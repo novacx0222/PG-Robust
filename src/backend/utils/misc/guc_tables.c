@@ -437,6 +437,13 @@ static const struct config_enum_entry robust_join_pairing_options[] = {
 	{NULL, 0, false}
 };
 
+static const struct config_enum_entry robust_ppi_anchor_options[] = {
+	{"pg", ROBUST_PPI_PG, false},
+	{"join", ROBUST_PPI_JOIN, false},
+	{"point", ROBUST_PPI_POINT, false},
+	{NULL, 0, false}
+};
+
 static const struct config_enum_entry shared_memory_options[] = {
 #ifndef WIN32
 	{"sysv", SHMEM_TYPE_SYSV, false},
@@ -5190,6 +5197,19 @@ struct config_enum ConfigureNamesEnum[] =
 		},
 		&robust_join_pairing,
 		ROBUST_PAIRING_NATIVE, robust_join_pairing_options,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"robust_ppi_anchor", PGC_USERSET, DEVELOPER_OPTIONS,
+			gettext_noop("Selects what a join querylet's error scales in a parameterized scan's rows."),
+			gettext_noop("pg: PostgreSQL's parameterized estimate of the join clauses; "
+						 "join: the querylet's own join estimate, the one its profile is relative to; "
+						 "point: nothing, parameterized rows stay at the point estimate (as in v20)."),
+			GUC_NOT_IN_SAMPLE | GUC_EXPLAIN
+		},
+		&robust_ppi_anchor,
+		ROBUST_PPI_PG, robust_ppi_anchor_options,
 		NULL, NULL, NULL
 	},
 

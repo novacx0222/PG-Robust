@@ -52,7 +52,11 @@ typedef struct RobustQuerylet
 	double		sel_est;		/* PostgreSQL's estimate of the querylet */
 	int			bin;			/* the profile bin of sel_est */
 	RobustVec  *x;				/* the draws, length N */
-	RobustVec  *mult;			/* m_q, length N */
+	RobustVec  *mult;			/* m_q, length N (times anchor) */
+	double		anchor;			/* in a parameterized scan, with
+								 * robust_ppi_anchor = join: sel_est over
+								 * PostgreSQL's selectivity of the clauses
+								 * there, folded into mult; else 1 */
 	bool		pushed;			/* at an outer join: all its clauses are
 								 * pushed down (it scales pselec, not jselec) */
 	List	   *ec_num;			/* "ec": pair querylets multiplied, */

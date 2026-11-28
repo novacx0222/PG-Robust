@@ -39,6 +39,7 @@ extern PGDLLIMPORT bool robust_gather_all;
 extern PGDLLIMPORT bool robust_select;
 extern PGDLLIMPORT bool robust_dominance;
 extern PGDLLIMPORT int robust_join_pairing;
+extern PGDLLIMPORT int robust_ppi_anchor;
 extern PGDLLIMPORT int add_path_limit;
 extern PGDLLIMPORT int retain_path_limit;
 extern PGDLLIMPORT int robust_final_path_limit;
@@ -61,6 +62,18 @@ typedef enum RobustPairing
 	ROBUST_PAIRING_NATIVE,		/* PostgreSQL's input paths */
 	ROBUST_PAIRING_RETAINED,	/* every path the inputs keep */
 } RobustPairing;
+
+/*
+ * robust_ppi_anchor: what a join querylet's multiplier scales in the row
+ * vector (and index selectivity) of a parameterized base relation scan (see
+ * robust_set_baserel_ppi_rows in robustrows.c)
+ */
+typedef enum RobustPpiAnchor
+{
+	ROBUST_PPI_PG,				/* PostgreSQL's parameterized estimate */
+	ROBUST_PPI_JOIN,			/* the querylet's own (join) estimate */
+	ROBUST_PPI_POINT,			/* none: ppi rows at the point, as in v20 */
+} RobustPpiAnchor;
 
 /*
  * The objectives and diversification functions, v20's numbering

@@ -219,6 +219,7 @@ make_querylet(PlannerInfo *root, const char *key, const char *fallback,
 		q->sel_est = sel_est;
 		q->bin = bin;
 		q->pushed = false;
+		q->anchor = 1.0;
 		q->x = x;
 		q->mult = robust_vec_make(x->n);
 		for (int s = 0; s < x->n; s++)
@@ -792,6 +793,7 @@ robust_ec_factor(PlannerInfo *root, Relids *num, int nnum,
 	q->sel_est = 0;
 	q->bin = -1;
 	q->pushed = pushed;
+	q->anchor = 1.0;
 	q->ec_num = nl;
 	q->ec_den = dl;
 	q->mult = robust_vec_make(error_sample_count);
@@ -998,6 +1000,11 @@ dump_querylets(RobustDump *d, List *querylets)
 		}
 		if (q->pushed)
 			appendStringInfoString(&buf, ",\"pushed\":true");
+		if (q->anchor != 1.0)
+		{
+			appendStringInfoString(&buf, ",\"anchor\":");
+			robust_json_number(&buf, q->anchor);
+		}
 		appendStringInfoChar(&buf, '}');
 	}
 	appendStringInfoChar(&buf, ']');
@@ -1210,6 +1217,115 @@ robust_set_appendrel_rows(PlannerInfo *root, RelOptInfo *rel)
 }
 
 /*
+ * Is rinfo one of the join clauses of the instance pair (a, b), a < b, as
+ * robust_join_querylets_at() groups them?
+ */
+static bool
+pair_clause(PlannerInfo *root, RestrictInfo *rinfo, Index a, Index b)
+{
+	Relids		rels = bms_difference(rinfo->clause_relids, root->outer_join_rels);
+	bool		result = false;
+
+	if (bms_num_members(rels) == 2 &&
+		!(rinfo->parent_ec != NULL && robust_ec_is_star(root, rinfo->parent_ec)))
+	{
+		int			r1 = bms_next_member(rels, -1);
+		int			r2 = bms_next_member(rels, r1);
+		Index		i1 = robust_instance_relid(root, r1);
+		Index		i2 = robust_instance_relid(root, r2);
+
+		result = (i1 == a && i2 == b) || (i1 == b && i2 == a);
+	}
+	bms_free(rels);
+	return result;
+}
+
+/*
+ * ppi_anchor
+ *		With robust_ppi_anchor = join, re-anchor the join querylets of a
+ *		parameterized scan of rel (and its class factor).
+ *
+ * A join querylet's profile is relative to its own estimate sel_est, the
+ * inner-join selectivity of its clauses (eqjoinsel: 1 / max of the two
+ * sides' ndistinct).  In a parameterized scan, PostgreSQL estimates the same
+ * clauses as restrictions of rel with the outer side a parameter (1 / the
+ * ndistinct of rel's column alone), which can be far from sel_est.  Scaling
+ * that estimate by the profile's multiplier would apply the error to a
+ * number it was not measured against.  So each such querylet gets
+ *
+ *		anchor = sel_est / sel_ppi,  mult'[s] = mult[s] * anchor
+ *
+ * where sel_ppi is PostgreSQL's selectivity of the querylet's clauses with
+ * rel as varRelid: the scan then has sel_restr * clamp01(sel_est e^x) in
+ * place of sel_restr * sel_ppi, and a nested loop's rows (outer rows times
+ * the scan's) match the join relation's.  For the class factor the
+ * querylet estimate is the inner-join selectivity of the class's clauses
+ * between rel and the outer relations, which the join relation's row count
+ * also starts from.  The restriction querylet (shared with rel) is left
+ * alone; the join querylets are this ppi's own copies, and so is the class
+ * factor, so only their mult pointers change.
+ */
+static void
+ppi_anchor(PlannerInfo *root, RelOptInfo *rel, ParamPathInfo *ppi,
+		   List *querylets)
+{
+	ListCell   *lc;
+
+	foreach(lc, querylets)
+	{
+		RobustQuerylet *q = (RobustQuerylet *) lfirst(lc);
+		List	   *clauses = NIL;
+		Selectivity sel_q;
+		Selectivity sel_ppi;
+		RobustVec  *m;
+		ListCell   *lr;
+
+		if (q->x != NULL && q->ib != 0)
+		{
+			foreach(lr, ppi->ppi_clauses)
+			{
+				RestrictInfo *rinfo = lfirst_node(RestrictInfo, lr);
+
+				if (pair_clause(root, rinfo, q->ia, q->ib))
+					clauses = lappend(clauses, rinfo);
+			}
+			sel_q = q->sel_est;
+		}
+		else if (q->x == NULL && strcmp(q->key, "ec") == 0)
+		{
+			SpecialJoinInfo sjinfo;
+
+			foreach(lr, ppi->ppi_clauses)
+			{
+				RestrictInfo *rinfo = lfirst_node(RestrictInfo, lr);
+
+				if (rinfo->parent_ec != NULL &&
+					robust_ec_is_star(root, rinfo->parent_ec))
+					clauses = lappend(clauses, rinfo);
+			}
+			if (clauses == NIL)
+				continue;
+			dummy_inner_sjinfo(&sjinfo, rel->relids, ppi->ppi_req_outer);
+			sel_q = clauselist_selectivity(root, clauses, 0, JOIN_INNER, &sjinfo);
+		}
+		else
+			continue;
+		if (clauses == NIL)
+			continue;
+		sel_ppi = clauselist_selectivity(root, clauses, rel->relid,
+										 JOIN_INNER, NULL);
+		list_free(clauses);
+		if (!(sel_q > 0.0) || !(sel_ppi > 0.0) || sel_q == sel_ppi)
+			continue;
+		q->anchor = sel_q / sel_ppi;
+		m = robust_vec_make(q->mult->n);
+		for (int s = 0; s < m->n; s++)
+			m->v[s] = q->mult->v[s] * q->anchor;
+		q->mult = m;
+	}
+}
+
+/*
  * robust_set_baserel_ppi_rows
  *		The row vector of a parameterized scan of base relation rel, whose
  *		selectivity (of its restrictions and the join clauses ppi enforces)
@@ -1219,21 +1335,31 @@ robust_set_appendrel_rows(PlannerInfo *root, RelOptInfo *rel)
  *					  rel rows[s])
  *
  * over the relation's restriction querylet and the join querylets among
- * ppi's clauses, mirroring get_parameterized_baserel_size().
+ * ppi's clauses, mirroring get_parameterized_baserel_size().  With
+ * robust_ppi_anchor = join the join querylets' multipliers include their
+ * anchor (see ppi_anchor); with point there are no querylets, and the rows
+ * are the point estimate in every scenario.
  */
 void
 robust_set_baserel_ppi_rows(PlannerInfo *root, RelOptInfo *rel,
 							ParamPathInfo *ppi, Selectivity sel)
 {
-	List	   *querylets = list_concat_copy(rel->robust_querylets,
-											 robust_join_querylets(root, ppi->ppi_clauses));
-	Relids		num = bms_union(rel->relids, ppi->ppi_req_outer);
-	RobustQuerylet *ecq;
+	List	   *querylets = NIL;
 
-	/* Multi-member classes: M(rel + outer) / (M(rel) M(outer)), M(rel) = 1 */
-	ecq = robust_ec_factor(root, &num, 1, &ppi->ppi_req_outer, 1, false);
-	if (ecq != NULL)
-		querylets = lappend(querylets, ecq);
+	if (robust_ppi_anchor != ROBUST_PPI_POINT)
+	{
+		Relids		num = bms_union(rel->relids, ppi->ppi_req_outer);
+		RobustQuerylet *ecq;
+
+		querylets = list_concat_copy(rel->robust_querylets,
+									 robust_join_querylets(root, ppi->ppi_clauses));
+		/* Multi-member classes: M(rel + outer) / (M(rel) M(outer)), M(rel) = 1 */
+		ecq = robust_ec_factor(root, &num, 1, &ppi->ppi_req_outer, 1, false);
+		if (ecq != NULL)
+			querylets = lappend(querylets, ecq);
+		if (robust_ppi_anchor == ROBUST_PPI_JOIN)
+			ppi_anchor(root, rel, ppi, querylets);
+	}
 
 	ppi->ppi_robust_rows = NULL;
 	ppi->ppi_robust_querylets = querylets;
@@ -1750,11 +1876,18 @@ robust_set_joinrel_ppi_rows(PlannerInfo *root, RelOptInfo *joinrel,
 								   num, 3, den, 3);
 	}
 
-	rows = join_rows(root, joinrel, outer_path->parent, inner_path->parent,
-					 sjinfo, restrict_clauses, sel, querylets, orows, irows,
-					 relrows,
-					 ovaries || ivaries || joinrel->robust_rows != NULL,
-					 &sels);
+	if (robust_ppi_anchor == ROBUST_PPI_POINT)
+	{
+		querylets = NIL;
+		rows = NULL;
+		sels = NULL;
+	}
+	else
+		rows = join_rows(root, joinrel, outer_path->parent, inner_path->parent,
+						 sjinfo, restrict_clauses, sel, querylets, orows, irows,
+						 relrows,
+						 ovaries || ivaries || joinrel->robust_rows != NULL,
+						 &sels);
 	ppi->ppi_robust_rows = rows;
 	ppi->ppi_robust_querylets = querylets;
 	ppi->ppi_rows = rows_set(root, rows, ppi->ppi_rows);
