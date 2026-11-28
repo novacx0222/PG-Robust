@@ -66,7 +66,9 @@ typedef enum RobustPairing
 /*
  * robust_ppi_anchor: what a join querylet's multiplier scales in the row
  * vector (and index selectivity) of a parameterized base relation scan (see
- * robust_set_baserel_ppi_rows in robustrows.c)
+ * robust_set_baserel_ppi_rows in robustrows.c).  The default is point: in the
+ * JOB pilots it beat both pg and join (accurate per-probe rows make the cost
+ * model shun nested loop probes that are in fact cheap)
  */
 typedef enum RobustPpiAnchor
 {

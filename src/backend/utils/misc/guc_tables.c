@@ -5209,7 +5209,7 @@ struct config_enum ConfigureNamesEnum[] =
 			GUC_NOT_IN_SAMPLE | GUC_EXPLAIN
 		},
 		&robust_ppi_anchor,
-		ROBUST_PPI_PG, robust_ppi_anchor_options,
+		ROBUST_PPI_POINT, robust_ppi_anchor_options,
 		NULL, NULL, NULL
 	},
 
