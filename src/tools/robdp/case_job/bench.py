@@ -1,10 +1,10 @@
-"""JOB benchmark: m0 (stock PG 16.2) vs m1 vs m3 on the PAR2QO test queries,
+"""JOB benchmark: m0 (stock PG 16.2) vs m1 vs m3 vs m4 on the PAR2QO test queries,
 with one set of error profiles for both robust planners.
 
     python3 bench.py --out DIR [--templates 1,2,...] [--skip 7,19,24,29]
         [--per 200] [--repeat 3] [--modes m0,m1,m3] [--configs cost0,pen8]
         [--par 2] [--timeout 60s] [--base_gucs enable_bitmapscan=off,geqo=off]
-        [--m1_gucs a=b,...] [--m3_gucs a=b,...] [--stock_in_modes]
+        [--m1_gucs a=b,...] [--m3_gucs a=b,...] [--m4_gucs a=b,...] [--stock_in_modes]
     python3 bench.py --out DIR --report [--csv FILE]
     python3 bench.py --out DIR --dry_run
 
@@ -50,7 +50,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import m1m3  # noqa: E402
-from m1m3 import CONFIGS, ROOT, Server, default_bin, robust_sets, select_queries, shape  # noqa: E402
+from m1m3 import CONFIGS, MODES, ROOT, Server, default_bin, robust_sets, select_queries, shape  # noqa: E402
 
 ALL_TEMPLATES = ','.join(str(t) for t in range(1, 34) if t != 29)
 
@@ -163,7 +163,7 @@ def report(args):
     tmpl = lambda q: q.rsplit('_testing', 1)[0]  # noqa: E731
     temps = sorted({tmpl(q) for q in base}, key=lambda t: int(t.split('-')[0]))
     series = []   # (label, mode, tag)
-    for mode in ('m0', 'm1', 'm3'):
+    for mode in MODES:
         tags = sorted({tg for r in rows.values() if r['mode'] == mode for tg in r if isinstance(r[tg], dict)},
                       key=lambda x: (x != 'pg', x))
         series += [(f'{mode}.{tg}', mode, tg) for tg in tags]
@@ -249,7 +249,7 @@ def main():
     ap.add_argument('--released', default=f'{ROOT}/PG-PAR2QO/code/data/imdb-new')
     ap.add_argument('--pgdata', default=f'{ROOT}/data/par2qo-ep/pgdata')
     ap.add_argument('--pglog', default=f'{ROOT}/data/par2qo-ep/pgdata.log')
-    for m in ('m0', 'm1', 'm3'):
+    for m in MODES:
         ap.add_argument(f'--{m}_bin', default=default_bin(m))
     ap.add_argument('--host', default='/tmp')
     ap.add_argument('--user', default='postgres')
@@ -265,12 +265,13 @@ def main():
     ap.add_argument('--extra_gucs', default='', help='a=b,... for the robust configurations of both m1 and m3')
     ap.add_argument('--m1_gucs', default='', help='a=b,... for the robust configurations of m1 only')
     ap.add_argument('--m3_gucs', default='', help='a=b,... for m3 only, e.g. robust_ec_forest=on')
+    ap.add_argument('--m4_gucs', default='', help='a=b,... for m4 only')
     ap.add_argument('--no_plans', action='store_true', help='do not keep the EXPLAIN ANALYZE plans')
     ap.add_argument('--report', action='store_true')
     ap.add_argument('--csv', help='with --report: per-query table')
     ap.add_argument('--dry_run', action='store_true')
     args = ap.parse_args()
-    m1m3.INSTALL.update(m0=args.m0_bin, m1=args.m1_bin, m3=args.m3_bin)
+    m1m3.INSTALL.update({m: getattr(args, f'{m}_bin') for m in MODES})
     for c in args.configs.split(','):
         if c not in CONFIGS:
             sys.exit(f'unknown configuration {c}; known: {", ".join(CONFIGS)}')
