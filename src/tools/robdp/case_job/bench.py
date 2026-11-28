@@ -296,7 +296,7 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     with open(f'{args.out}/meta.jsonl', 'a') as f:
         f.write(json.dumps(dict(vars(args), templates=','.join(temps), started=time.strftime('%F %T'),
-                                bins={m: m1m3.INSTALL[m] for m in modes})) + '\n')
+                                bin_dirs={m: m1m3.INSTALL[m] for m in modes})) + '\n')
     rows = load_rows(args.out)
     todo_total = sum(1 for t, qs in work for m in modes for name, _ in qs if f'{m}|{name}' not in rows)
     print(f'{n} queries x {len(modes)} modes; {todo_total} (mode, query) pairs to run, '
