@@ -333,6 +333,17 @@ def save_plan(d, t, name, tag, p):
         json.dump([p], f)
 
 
+def check_profiles(args, modes, temps):
+    """robust modes plan on the error profiles: stop unless every template has its directory, non-empty"""
+    if all(m == 'm0' for m in modes):
+        return
+    base = f'{args.profiles}/{args.workload}'
+    missing = [t for t in temps if not os.path.isdir(f'{base}/{t}') or not os.listdir(f'{base}/{t}')]
+    if missing:
+        sys.exit(f"no error profiles for {', '.join(missing)} in {base}/ (expected {base}/<template>/, "
+                 f"--profiles is the directory that holds {args.workload}/)")
+
+
 def collect(args):
     skip = set(args.skip.split(',')) - {''}
     temps = [q for q in args.templates.split(',') if q and q not in skip]
@@ -341,6 +352,7 @@ def collect(args):
     for m in modes:
         if not os.path.exists(f'{m1m3.INSTALL[m]}/postgres'):
             sys.exit(f'no {m} binaries in {m1m3.INSTALL[m]} (--{m}_bin)')
+    check_profiles(args, modes, [t for t, _ in work])
     done, res = set(), {}
     for m in modes:
         d = outdir(args, m)
@@ -363,8 +375,6 @@ def collect(args):
             todo = [(name, sql) for name, sql in qs if f'{mode}|{name}' not in done]
             if not todo:
                 continue
-            if mode != 'm0' and not os.path.isdir(prof):
-                print(f'WARNING: no profiles for {t} in {prof}', flush=True)
             srv.use(mode)
             d_out = outdir(args, mode)
             for name, sql in todo:

@@ -117,6 +117,8 @@ def main():
     for c in args.configs.split(','):
         if c not in CONFIGS:
             sys.exit(f'unknown configuration {c}; known: {", ".join(CONFIGS)}')
+    skip = set(args.skip.split(',')) - {''}
+    plan_hints.check_profiles(args, modes, [f'{q}-0' for q in args.templates.split(',') if q and q not in skip])
     for mode in modes:
         conf, kv = run_conf(args, mode)
         a = copy.copy(args)
