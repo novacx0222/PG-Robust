@@ -24,7 +24,10 @@ stock PostgreSQL 16.2 with pg_hint_plan, under the paper's postgresql.conf.
      (query, executed hint) runs once;
    - else --warmup untimed runs and --repeat EXPLAIN ANALYZE runs, median, a
      timeout counts as --timeout and ends the repeats.
-   OUT/results.jsonl, one line per task (resumable); OUT/plans/<template>.jsonl.gz:
+   OUT/results.jsonl, one line per task.  Resumable: a rerun of the same command
+   skips the tasks already there (task ids hash query, hint and shape), except
+   failed ones (--keep_errors: those too); a task cut off midway runs again.
+   OUT/plans/<template>.jsonl.gz:
    the check and executed plans; OUT/notes.md.
 3. --report: every member gets its task's result, plan_ms from its collection
    (the picking planner's planning time), total_ms = plan_ms + exec_ms; then
@@ -188,6 +191,8 @@ def run(args, tasks, problems):
     if args.tasks_only:
         return
     done = load_results(args.out)
+    if not args.keep_errors:   # a task that failed (server restart, out of memory) runs again; its new line wins
+        done = {k: r for k, r in done.items() if 'error' not in r}
     todo = sum(1 for x in tasks if x['id'] not in done)
     with open(f'{args.out}/meta.jsonl', 'a') as f:
         f.write(json.dumps(dict(vars(args), started=time.strftime('%F %T'), exec_bin=m1m3.INSTALL['m0'])) + '\n')
@@ -307,6 +312,7 @@ def main():
     ap.add_argument('--per', type=int, default=50, help='the first N test queries of each template')
     ap.add_argument('--native', action='store_true', help='also run m0 without hints (tag native)')
     ap.add_argument('--check_only', action='store_true')
+    ap.add_argument('--keep_errors', action='store_true', help='a rerun skips failed tasks too (default: runs them again)')
     ap.add_argument('--tasks_only', action='store_true', help='write tasks.jsonl and print the counts, no server')
     ap.add_argument('--rows', action='store_true', help='fit: try the hints with Rows first')
     ap.add_argument('--repair_k', default='10,100,1000,10000,100000,1000000')
