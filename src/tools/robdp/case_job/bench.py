@@ -231,8 +231,8 @@ def report(args):
         print(f'per-query table: {args.csv}')
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def add_common_args(ap):
+    """The run settings bench.py shares with plan_hints.py: queries, modes, server, robust settings"""
     ap.add_argument('--out', required=True, help='results directory')
     ap.add_argument('--templates', default=ALL_TEMPLATES)
     ap.add_argument('--skip', default='', help='templates to leave out, e.g. 7,19,24,29')
@@ -266,6 +266,11 @@ def main():
     ap.add_argument('--m1_gucs', default='', help='a=b,... for the robust configurations of m1 only')
     ap.add_argument('--m3_gucs', default='', help='a=b,... for m3 only, e.g. robust_ec_forest=on')
     ap.add_argument('--m4_gucs', default='', help='a=b,... for m4 only')
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_common_args(ap)
     ap.add_argument('--no_plans', action='store_true', help='do not keep the EXPLAIN ANALYZE plans')
     ap.add_argument('--report', action='store_true')
     ap.add_argument('--csv', help='with --report: per-query table')
