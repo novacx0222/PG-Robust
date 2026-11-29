@@ -42,6 +42,7 @@ import math
 import os
 import re
 import statistics
+import shlex
 import subprocess
 import sys
 import time
@@ -128,10 +129,22 @@ class Server:
         p = subprocess.run(['ps', '-o', 'command=', '-p', pid], capture_output=True, text=True)
         return p.stdout.split()[0] if p.stdout.strip() else None
 
+    def running_opts(self):
+        """the running postmaster's options after -D (postmaster.opts), e.g. ['-p', '55503', '-c', 'x=y']"""
+        f = f'{self.args.pgdata}/postmaster.opts'
+        if not os.path.exists(f):
+            return None
+        argv = shlex.split(open(f).read())[1:]
+        if '-D' in argv:
+            i = argv.index('-D')
+            del argv[i:i + 2]
+        return argv
+
     def use(self, mode):
         want = f'{INSTALL[mode]}/postgres'
         cur = self.running_binary()
-        if cur != want:
+        opts = shlex.split(f'-p {self.args.port} {self.args.server_opts}')
+        if cur != want or (cur and self.running_opts() != opts):   # another binary, or other options
             if cur:
                 subprocess.run([os.path.join(os.path.dirname(cur), 'pg_ctl'), '-D', self.args.pgdata, '-w',
                                 'stop', '-m', 'fast'], check=True, capture_output=True)

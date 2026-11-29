@@ -3,7 +3,7 @@ run on one binary (stock PostgreSQL 16.2 with pg_hint_plan 1.6) and planning and
 execution are measured apart.
 
     python3 plan_hints.py --out DIR [--modes m0,m1,m4] [--configs cost0,pen8]
-        [--plan_repeat 3] [--analyze] [--rows] [bench.py's query, server and robust options]
+        [--plan_repeat 3] [--analyze] [bench.py's query, server and robust options]
     python3 plan_hints.py --out DIR --from_plans BENCH_DIR [--modes ...]
     python3 plan_hints.py --hint PLAN.json [--rows]
 
@@ -11,12 +11,21 @@ Collection (the first form): the queries, profiles and settings are bench.py's
 (template-major; the first --per leak-free test queries).  For every template and
 mode the server on --pgdata is restarted with that mode's binaries; for every query
 and tag (m0: pg = stock; the robust modes: --configs, plus pg with --stock_in_modes)
---warmup untimed EXPLAINs, then --plan_repeat EXPLAIN (SUMMARY, FORMAT JSON) runs
-give the planning time (median) and the plan.  --analyze runs the first of them as
-EXPLAIN ANALYZE (the same plan, plus one execution; not needed for the hints).
-DIR/hints.jsonl gets one line per (mode, query) with, per tag: hint, core (see
-core_shape), shape, plan_ms, plan_runs, cost, stable (the same shape in every
-run), workers, warnings.  The plan JSON goes to DIR/plans/<mode>/<template>.jsonl.gz.
+--warmup untimed EXPLAINs (default 0), then --plan_repeat EXPLAIN (SUMMARY, FORMAT
+JSON) runs give the planning time (median) and the plan.  --analyze runs the first
+of them as EXPLAIN ANALYZE (the same plan, plus one execution; not needed for the
+hints).  A DIR containing {mode} gives every mode a directory of its own (e.g.
+--out ~/experiments/{mode}-plans-1128); in each:
+  hints.jsonl   one line per query: mode, query, template and, per tag, hint,
+                hint_rows (the same with Rows hints; hint_rows_div: a partial node's 1 row too
+                times the parallel divisor), core (see core_shape), shape,
+                plan_ms, plan_runs, cost, stable (the same shape in every run),
+                workers, warnings; or error
+  plans/<template>/<query>.<tag>.json   the plan: EXPLAIN (SUMMARY, FORMAT JSON)
+                output of the first run, as PostgreSQL prints it
+  notes.md      what was collected, with which binary, source commit, settings,
+                profiles and queries; a line per start and end of a run
+  meta.jsonl    the command-line settings of every start
 A rerun skips the (mode, query) pairs already in hints.jsonl.
 
 --from_plans: the same lines from a bench.py run's plan logs, without a server
@@ -35,10 +44,14 @@ What a hint pins (pg_hint_plan 1.6 on PostgreSQL 16):
     parallel-aware scans and Parallel(a 0 hard) for the others;
   - Set(enable_X off) for what the plan does not use: Materialize, Memoize,
     Incremental Sort, Gather Merge, hashed aggregation;
-  - with --rows, Rows(rels #n) for every join: the hinted planner then sees the
-    picking planner's row estimates (hash batches, Memoize sizes, Gather costs).
-What it cannot pin: where Gather / Gather Merge, Materialize and Sort go, and
-everything the executing planner derives from its own estimates.  Whether a hinted
+  - hint_rows only: Rows(rels #n) for every join, so that the hinted planner sees
+    the picking planner's row estimates (hash batches, Memoize sizes, Gather costs);
+    a partial node under Gather counts its rows per process, the joinrel's are
+    that times the parallel divisor.
+What it cannot pin: where Gather / Gather Merge, Materialize and Sort go, whether
+a nested loop memoizes its inner side (Memoize only allows it: run_hinted.py
+repairs that with Rows), and everything else the executing planner derives from
+its own estimates.  Whether a hinted
 plan came out as picked is for the run: compare core_shape of both plans.
 """
 import argparse
@@ -46,6 +59,7 @@ import gzip
 import json
 import os
 import statistics
+import subprocess
 import sys
 import time
 
@@ -74,6 +88,27 @@ def index_names(n):
     return out
 
 
+def parallel_divisor(workers):
+    """get_parallel_divisor of costsize.c (parallel_leader_participation on): a partial path's rows are
+    its rel's rows over this"""
+    return workers + max(0.0, 1.0 - 0.3 * workers) if workers else 1.0
+
+
+def is_partial(n):
+    """whether n (under a Gather) is a partial path, whose Plan Rows are per process: a parallel-aware
+    node, a join whose outer side is partial, a wrapper over a partial node; an inner side replicated
+    in every process is not"""
+    t = n['Node Type']
+    if t in ('Gather', 'Gather Merge') or not n.get('Plans'):
+        return bool(n.get('Parallel Aware'))
+    if n.get('Parallel Aware'):
+        return True
+    kids = [c for c in n['Plans'] if c.get('Parent Relationship') not in ('InitPlan', 'SubPlan')]
+    if t in JOINS:
+        return is_partial(kids[0])
+    return any(is_partial(c) for c in kids)
+
+
 def unwrap(n):
     """the node below single-input wrappers (Hash, Materialize, Memoize, Sort, Gather, ...)"""
     while n['Node Type'] not in JOINS and n['Node Type'] not in SCANS and len(n.get('Plans', [])) == 1:
@@ -87,25 +122,33 @@ class PlanHints:
     def __init__(self, plan, rows=False):
         self.rows = rows
         self.joins, self.memo, self.scans, self.warnings = [], [], [], []
+        self.outer = {}   # join rels -> rels of its outer side
         self.types, self.agg = set(), set()
         self.workers = 0
         root = plan['Plan'] if 'Plan' in plan else plan
         self.tree, self.rels = self.walk(root)
 
-    def walk(self, n):
+    def walk(self, n, div=1.0):
+        """div: the parallel divisor of the Gather above n (Plan Rows of a partial node are per process)"""
         t = n['Node Type']
         self.types.add(t)
         if t == 'Aggregate':
             self.agg.add(n.get('Strategy'))
         if t in ('Gather', 'Gather Merge'):
             self.workers = max(self.workers, n.get('Workers Planned', 0))
+            div = parallel_divisor(n.get('Workers Planned', 0))
         kids = [c for c in n.get('Plans', []) if c.get('Parent Relationship') not in ('InitPlan', 'SubPlan')]
         if len(kids) != len(n.get('Plans', [])):
             self.warnings.append(f'{t}: InitPlan/SubPlan not hinted')
         if t in JOINS:
-            (lo, ro), (li, ri) = self.walk(kids[0]), self.walk(kids[1])
+            (lo, ro), (li, ri) = self.walk(kids[0], div), self.walk(kids[1], div)
             rels = ro | ri
-            self.joins.append((JOINS[t], rels, n['Plan Rows']))
+            # the joinrel's rows, as Rows() sets them: per-process rows times the parallel divisor; but a
+            # per-process 1 is a clamped estimate of anything up to 3.6, about 1 (rows) or the divisor (rows_div)
+            mult = div if div > 1 and is_partial(n) else 1.0
+            r = n['Plan Rows']
+            self.joins.append((JOINS[t], rels, r * mult if r > 1 else r, r * mult))
+            self.outer[frozenset(rels)] = ro
             if t == 'Nested Loop':
                 self.memo.append((rels, kids[1]['Node Type'] == 'Memoize'))
             return (lo, li), rels
@@ -124,13 +167,13 @@ class PlanHints:
             self.warnings.append(f'{t} on {n["Alias"]}: scan not hinted')
             return n['Alias'], {n['Alias']}
         if len(kids) == 1:
-            return self.walk(kids[0])
+            return self.walk(kids[0], div)
         if not kids:
             return None, set()
         self.warnings.append(f'{t} with {len(kids)} inputs: only the first is hinted')
         for c in kids[1:]:
-            self.walk(c)
-        return self.walk(kids[0])
+            self.walk(c, div)
+        return self.walk(kids[0], div)
 
     def leading(self, tr):
         return tr if isinstance(tr, str) else f'({self.leading(tr[0])} {self.leading(tr[1])})'
@@ -139,13 +182,14 @@ class PlanHints:
         h = []
         if isinstance(self.tree, tuple):
             h.append(f'Leading({self.leading(self.tree)})')
-        h += [f'{m}({rels_str(r)})' for m, r, _ in self.joins]
+        h += [f'{m}({rels_str(r)})' for m, r, *_ in self.joins]
         h += [f"{'Memoize' if m else 'NoMemoize'}({rels_str(r)})" for r, m in self.memo]
         h += [s for _, s, _ in self.scans]
         if self.workers:
             h += [f'Parallel({a} {self.workers if p else 0} hard)' for a, _, p in self.scans]
         if self.rows:
-            h += [f'Rows({rels_str(r)} #{max(1, round(n))})' for _, r, n in self.joins]
+            h += [f'Rows({rels_str(r)} #{max(1, round(j[3] if self.rows == "div" else j[2]))})'
+                  for j in self.joins for r in [j[1]]]
         h.append(f'Set(max_parallel_workers_per_gather {self.workers})')
         h += [f'Set({g} off)' for t, g in OFF_UNLESS.items() if t not in self.types]
         if 'Aggregate' in self.types and 'Hashed' not in self.agg and 'Mixed' not in self.agg:
@@ -168,10 +212,102 @@ def core_shape(n):
     return t
 
 
-def describe(plan, rows):
-    ph = PlanHints(plan, rows)
-    return dict(hint=ph.hint(), core=core_shape(plan), shape=shape(plan['Plan']), workers=ph.workers,
-                cost=plan['Plan']['Total Cost'], warnings=ph.warnings)
+def describe(plan):
+    ph = PlanHints(plan)
+    hint = ph.hint()
+    ph.rows = True
+    hint_rows = ph.hint()
+    ph.rows = 'div'
+    return dict(hint=hint, hint_rows=hint_rows, hint_rows_div=ph.hint(), core=core_shape(plan), shape=shape(plan['Plan']),
+                workers=ph.workers, cost=plan['Plan']['Total Cost'], warnings=ph.warnings)
+
+
+DESC = {'m0': 'stock PostgreSQL 16.2', 'm1': 'v20, the robust planner of the paper (PG-Robust robdp/m1)',
+        'm3': 'the m2 rewrite at tag robdp-m3', 'm4': 'the m2 rewrite at tag robdp-m4: m3 with robust_ppi_anchor = point'}
+
+
+def outdir(args, mode):
+    return args.out.replace('{mode}', mode)
+
+
+def build_info(bindir):
+    """binary version, configure line and source commit of an install (via <ROOT>/build/<name>/config.log)"""
+    info = dict(bin=bindir)
+    try:
+        info['version'] = subprocess.run([f'{bindir}/postgres', '--version'], capture_output=True,
+                                         text=True).stdout.strip()
+    except OSError as e:
+        info['version'] = f'? ({e})'
+    cl = f'{m1m3.ROOT}/build/{os.path.basename(os.path.dirname(bindir))}/config.log'
+    src = None
+    if os.path.exists(cl):
+        for line in open(cl):
+            if line.startswith('  $ ') and 'configure' in line:
+                info['configure'] = line.strip()[2:]
+                src = os.path.dirname(line.split()[1])
+                break
+    if src and os.path.exists(f'{src}/.git'):
+        g = lambda *a: subprocess.run(['git', '-C', src] + list(a), capture_output=True, text=True).stdout.strip()  # noqa: E731
+        info.update(src=src, commit=g('rev-parse', 'HEAD'), describe=g('describe', '--tags', '--always'),
+                    branch=g('rev-parse', '--abbrev-ref', 'HEAD'),
+                    modified=[x[3:] for x in subprocess.run(['git', '-C', src, 'status', '--short', '--untracked-files=no'],
+                                                            capture_output=True, text=True).stdout.splitlines()][:20])
+    return info
+
+
+def write_notes(d, mode, args, work):
+    """notes.md: written on the first start, a line appended on every later one"""
+    first = not os.path.exists(f'{d}/notes.md')
+    with open(f'{d}/notes.md', 'a') as f:
+        if first:
+            b = build_info(m1m3.INSTALL[mode])
+            fp = f'{args.profiles}/{args.workload}/stats_fingerprint.txt'
+            prof = f'{args.profiles}/{args.workload}/<template>'
+            counts = ', '.join(f"{t.split('-')[0]}: {len(qs)}" for t, qs in work)
+            f.write(f"# {mode} plans ({time.strftime('%Y-%m-%d')})\n\n"
+                    f"Plans picked by **{mode}** ({DESC.get(mode, mode)}) for the PAR2QO JOB test queries "
+                    f"({args.workload} workload), saved as JSON, with the pg_hint_plan hint that pins each plan, "
+                    f"so that all plans can be run later on one binary (stock PostgreSQL 16.2 + pg_hint_plan). "
+                    f"Collected by plan_hints.py (PG-Robust-v2/src/tools/robdp/case_job); nothing was executed"
+                    f"{' (except one EXPLAIN ANALYZE per plan: --analyze)' if args.analyze else ''}.\n\n"
+                    f"## Binary\n\n- bin: `{b['bin']}`\n- version: {b.get('version')}\n"
+                    f"- configure: `{b.get('configure', '?')}`\n- source: `{b.get('src', '?')}`, branch "
+                    f"{b.get('branch', '?')}, {b.get('describe', '?')} ({b.get('commit', '?')})\n"
+                    + (f"- modified files at collection time: {', '.join(b['modified'])}\n" if b.get('modified') else '')
+                    + "\n## Settings\n\n" + getattr(args, 'notes_extra', '')
+                    + f"- every statement: max_parallel_workers_per_gather = {args.par}; "
+                    + '; '.join(x.replace('=', ' = ') for x in args.base_gucs.split(',') if x) + '\n')
+            for tag in tags_of(mode, args):
+                st = bench.tag_sets(mode, tag, prof, args).strip().replace('\n', ' ')
+                f.write(f"- tag `{tag}`: {st or 'stock planner, no robust settings'}\n")
+            if mode != 'm0':
+                f.write(f"- error profiles: `{prof}/` (the same profiles for every robust mode; "
+                        f"{args.samples} scenarios, {args.bins} bins, seed {args.seed})\n")
+                if os.path.exists(fp):
+                    f.write(f"- profile statistics fingerprint (`{fp}`): "
+                            + ' / '.join(open(fp).read().splitlines()[:2]) + '\n')
+            f.write(f"- planning time: median of {args.plan_repeat} EXPLAIN runs after {args.warmup} warm-up(s)\n"
+                    f"\n## Queries\n\n- templates {','.join(t.split('-')[0] for t, _ in work)} "
+                    f"(skipped: {args.skip or 'none'})\n"
+                    f"- per template the first {args.per} test queries of `<template>_testing.json`"
+                    + ('' if args.keep_leaked else ', after dropping test queries whose SQL also occurs in the '
+                       'training data (training_50/400 and the released training_400)')
+                    + f"\n- {sum(len(qs) for _, qs in work)} queries; per template: {counts}\n"
+                    "\n## Files\n\n"
+                    "- `hints.jsonl`: one line per query: mode, query, template and, per tag, hint (pg_hint_plan "
+                    "comment), hint_rows (the same plus Rows hints with this planner's join estimates), hint_rows_div (Rows with a partial "
+                    "node's 1 row times the parallel divisor), core "
+                    "(joins/scans/methods/indexes, for checking a hinted plan), shape, plan_ms (median), plan_runs, "
+                    "cost, stable (same plan in every run), workers, warnings; or error\n"
+                    "- `plans/<template>/<query>.<tag>.json`: EXPLAIN (SUMMARY, FORMAT JSON) output of the first run\n"
+                    "- `meta.jsonl`: the command-line settings of every start\n\n## Runs\n\n")
+        f.write(f"- {time.strftime('%F %T')} start: {sum(len(qs) for _, qs in work)} queries, modes {args.modes}\n")
+
+
+def notes_end(d, n, errors, unstable, hours):
+    with open(f'{d}/notes.md', 'a') as f:
+        f.write(f"- {time.strftime('%F %T')} end: {n} queries planned in {hours:.2f} h; {errors} tag errors, "
+                f"{unstable} unstable plans\n")
 
 
 def load_done(out):
@@ -188,6 +324,12 @@ def tags_of(mode, args):
     return ['pg'] if mode == 'm0' else (['pg'] if args.stock_in_modes else []) + args.configs.split(',')
 
 
+def save_plan(d, t, name, tag, p):
+    os.makedirs(f'{d}/plans/{t}', exist_ok=True)
+    with open(f'{d}/plans/{t}/{name}.{tag}.json', 'w') as f:
+        json.dump([p], f)
+
+
 def collect(args):
     skip = set(args.skip.split(',')) - {''}
     temps = [q for q in args.templates.split(',') if q and q not in skip]
@@ -196,18 +338,22 @@ def collect(args):
     for m in modes:
         if not os.path.exists(f'{m1m3.INSTALL[m]}/postgres'):
             sys.exit(f'no {m} binaries in {m1m3.INSTALL[m]} (--{m}_bin)')
-    os.makedirs(args.out, exist_ok=True)
-    with open(f'{args.out}/meta.jsonl', 'a') as f:
-        f.write(json.dumps(dict(vars(args), templates=','.join(temps), started=time.strftime('%F %T'),
-                                bin_dirs={m: m1m3.INSTALL[m] for m in modes})) + '\n')
-    done = load_done(args.out)
+    done, res = set(), {}
+    for m in modes:
+        d = outdir(args, m)
+        os.makedirs(d, exist_ok=True)
+        with open(f'{d}/meta.jsonl', 'a') as f:
+            f.write(json.dumps(dict(vars(args), templates=','.join(temps), started=time.strftime('%F %T'),
+                                    bin_dirs={x: m1m3.INSTALL[x] for x in modes})) + '\n')
+        write_notes(d, m, args, work)
+        done |= load_done(d)
+        res[m] = open(f'{d}/hints.jsonl', 'a')
     todo_total = sum(1 for _, qs in work for m in modes for name, _ in qs if f'{m}|{name}' not in done)
     print(f'{sum(len(qs) for _, qs in work)} queries x modes {",".join(modes)}; {todo_total} (mode, query) pairs '
-          f'to plan; hints in {args.out}/hints.jsonl', flush=True)
+          f'to plan; hints in ' + ', '.join(f'{outdir(args, m)}/hints.jsonl' for m in modes), flush=True)
     srv = Server(args)
-    plans = bench.PlanLog(args.out, True)
-    res = open(f'{args.out}/hints.jsonl', 'a')
     t0, n = time.time(), 0
+    stats = {m: [0, 0, 0] for m in modes}   # queries, tag errors, unstable
     for t, qs in work:
         prof = f'{args.profiles}/{args.workload}/{t}'
         for mode in modes:
@@ -217,6 +363,7 @@ def collect(args):
             if mode != 'm0' and not os.path.isdir(prof):
                 print(f'WARNING: no profiles for {t} in {prof}', flush=True)
             srv.use(mode)
+            d_out = outdir(args, mode)
             for name, sql in todo:
                 row = dict(mode=mode, query=name, template=t)
                 for tag in tags_of(mode, args):
@@ -229,31 +376,39 @@ def collect(args):
                             p = srv.explain(sql, st, True)
                             if p is None:
                                 raise RuntimeError(f'EXPLAIN ANALYZE hit the {args.timeout} timeout')
-                            d = describe(p, args.rows)
+                            d = describe(p)
                             d['exec_ms'] = p['Execution Time']
                             runs.append(p['Planning Time'])
                             shapes.add(d['shape'])
-                            plans.write(mode, t, dict(mode=mode, query=name, tag=tag, run=0, plan=p))
+                            save_plan(d_out, t, name, tag, p)
                         while len(runs) < args.plan_repeat:
                             p = srv.explain(sql, st, False)
                             if d is None:
-                                d = describe(p, args.rows)
-                                plans.write(mode, t, dict(mode=mode, query=name, tag=tag, run=0, plan=p))
+                                d = describe(p)
+                                save_plan(d_out, t, name, tag, p)
                             runs.append(p['Planning Time'])
                             shapes.add(shape(p['Plan']))
                         d.update(plan_ms=statistics.median(runs), plan_runs=runs, stable=len(shapes) == 1)
                         row[tag] = d
+                        stats[mode][2] += not d['stable']
                     except Exception as e:  # noqa: BLE001 (recorded per tag)
                         row[tag] = dict(error=str(e)[-500:])
-                res.write(json.dumps(row) + '\n')
-                res.flush()
+                        stats[mode][1] += 1
+                res[mode].write(json.dumps(row) + '\n')
+                res[mode].flush()
+                stats[mode][0] += 1
                 n += 1
                 el = time.time() - t0
+                eta = el / n * (todo_total - n)
                 cells = ' | '.join(f"{k} {v['plan_ms']:.0f}ms{'' if v['stable'] else ' UNSTABLE'}"
-                                   if 'plan_ms' in v else f'{k} ERR' for k, v in row.items() if isinstance(v, dict))
-                print('%s %-16s %5d/%d %s | %s' % (mode, name, n, todo_total, time.strftime('%H:%M:%S', time.gmtime(el)),
-                                                cells), flush=True)
-    res.close()
+                                   if 'plan_ms' in v else f"{k} ERR {v['error'][-80:]!r}"
+                                   for k, v in row.items() if isinstance(v, dict))
+                print('%s %-16s %5d/%d %s ETA %dh%02dm | %s' % (mode, name, n, todo_total,
+                                                             time.strftime('%H:%M:%S', time.gmtime(el)),
+                                                             eta // 3600, eta % 3600 // 60, cells), flush=True)
+    for m in modes:
+        res[m].close()
+        notes_end(outdir(args, m), *stats[m], (time.time() - t0) / 3600)
     print(f'done in {(time.time() - t0) / 3600:.2f} h', flush=True)
 
 
@@ -261,15 +416,15 @@ def from_plans(args):
     """hints.jsonl lines from a bench.py run (its plans/ and results.jsonl)"""
     modes = args.modes.split(',')
     rows = bench.load_rows(args.from_plans)
-    os.makedirs(args.out, exist_ok=True)
-    done = load_done(args.out)
-    res = open(f'{args.out}/hints.jsonl', 'a')
     n = 0
     for mode in modes:
         d = f'{args.from_plans}/plans/{mode}'
         if not os.path.isdir(d):
             print(f'no plans for {mode} in {d}')
             continue
+        os.makedirs(outdir(args, mode), exist_ok=True)
+        done = load_done(outdir(args, mode))
+        res = open(f'{outdir(args, mode)}/hints.jsonl', 'a')
         for fn in sorted(os.listdir(d)):
             first = {}
             for line in gzip.open(f'{d}/{fn}', 'rt'):
@@ -287,13 +442,13 @@ def from_plans(args):
                     if (q, src) not in first:
                         row[tag] = dict(error=f'no plan of {src} in {d}/{fn}')
                         continue
-                    x = describe(first[(q, src)], args.rows)
+                    x = describe(first[(q, src)])
                     x.update(plan_ms=b.get('plan_ms'), from_tag=src, exec_ms=b.get('exec_ms'))
                     row[tag] = x
                 res.write(json.dumps(row) + '\n')
                 n += 1
-    res.close()
-    print(f'{n} (mode, query) lines added to {args.out}/hints.jsonl')
+        res.close()
+    print(f'{n} (mode, query) lines added under {args.out}')
 
 
 def main():
@@ -304,17 +459,16 @@ def main():
         args = ap.parse_args()
         p = json.load(open(args.hint))
         p = p[0] if isinstance(p, list) else p
-        d = describe(p, args.rows)
-        print(d['hint'])
+        d = describe(p)
+        print(d['hint_rows' if args.rows else 'hint'])
         print('core:', d['core'])
         for w in d['warnings']:
             print('warning:', w)
         return
     bench.add_common_args(ap)
-    ap.set_defaults(modes='m0,m1,m4', warmup=1)
+    ap.set_defaults(modes='m0,m1,m4', warmup=0, skip='7,19,24,29')
     ap.add_argument('--plan_repeat', type=int, default=3, help='EXPLAIN runs per tag; planning time = their median')
     ap.add_argument('--analyze', action='store_true', help='the first run is EXPLAIN ANALYZE (records exec_ms)')
-    ap.add_argument('--rows', action='store_true', help='add Rows hints with the picking planner\'s join estimates')
     ap.add_argument('--from_plans', help='a bench.py --out directory: hints from its plan logs, no server')
     args = ap.parse_args()
     m1m3.INSTALL.update({m: getattr(args, f'{m}_bin') for m in m1m3.MODES})
