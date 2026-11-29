@@ -37,6 +37,7 @@ templates but 29.
     python3 m1m3.py --out res.json --report
 """
 import argparse
+import fcntl
 import json
 import math
 import os
@@ -110,6 +111,9 @@ def robust_sets(mode, prof, cfg, args):
     return ''.join("SET %s = '%s';\n" % x for x in kv.items())
 
 
+LOCKS = {}   # lock file -> open file, held by this process (Server.lock)
+
+
 class Server:
     def __init__(self, args):
         self.args = args
@@ -140,7 +144,26 @@ class Server:
             del argv[i:i + 2]
         return argv
 
+    def lock(self):
+        """one run per server: an exclusive lock on <pgdata>.lock for this process's lifetime, so that a second
+        script on the same --pgdata stops here instead of restarting the server under the first"""
+        path = os.path.abspath(f"{self.args.pgdata.rstrip('/')}.lock")
+        if path in LOCKS:      # this process holds it already (another Server object)
+            return
+        f = open(path, 'a+')
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            f.seek(0)
+            raise SystemExit(f'{f.name} is held by another run ({f.read().strip() or "?"}): '
+                             'it uses this server; wait for it or use another --pgdata')
+        f.truncate(0)
+        f.write(f'pid {os.getpid()}: {" ".join(sys.argv)}\n')
+        f.flush()
+        LOCKS[path] = f
+
     def use(self, mode):
+        self.lock()
         want = f'{INSTALL[mode]}/postgres'
         cur = self.running_binary()
         opts = shlex.split(f'-p {self.args.port} {self.args.server_opts}')

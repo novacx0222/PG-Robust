@@ -27,7 +27,8 @@ robust configurations --configs on the error profiles --profiles/<workload>/<t>/
 (the same profiles for m1 and m4).
 
 Output, DIR/<pg>/ (plan_hints.py): hints.jsonl, plans/<template>/<query>.<tag>.json,
-meta.jsonl, notes.md.  Resumable: a rerun skips the queries already in hints.jsonl.
+meta.jsonl, notes.md.  Resumable: a rerun skips the queries already in hints.jsonl,
+except those with an error (a server restart, an OOM): it plans them again.
 """
 import argparse
 import copy
@@ -94,6 +95,8 @@ def main():
     ap.add_argument('--leak_filter', action='store_true', help='drop test queries whose SQL occurs in training')
     ap.add_argument('--plan_repeat', type=int, default=3, help='EXPLAIN runs per tag; planning time = their median')
     ap.add_argument('--analyze', action='store_true', help='the first run is EXPLAIN ANALYZE (records exec_ms)')
+    ap.add_argument('--keep_errors', action='store_true', help='a rerun skips queries with tag errors too '
+                    '(default: plans them again)')
     ap.add_argument('--dry_run', action='store_true', help='write the conf, start the server, print settings; no plans')
     ap.set_defaults(skip='29', warmup=0, base_gucs='', modes=None)
     args = ap.parse_args()

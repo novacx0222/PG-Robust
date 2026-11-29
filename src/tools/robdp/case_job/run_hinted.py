@@ -345,8 +345,9 @@ def gm(xs):
     return math.exp(sum(map(math.log, xs)) / len(xs)) if xs else float('nan')
 
 
-def report(args):
-    rows = bench.load_rows(args.out)
+def report(args, rows=None):
+    """rows: {'mode|query': {mode, query, template, <tag>: {...}}}, by default DIR/results.jsonl"""
+    rows = bench.load_rows(args.out) if rows is None else rows
     base = {r['query']: r['pg'] for r in rows.values() if r['mode'] == 'm0' and isinstance(r.get('pg'), dict)
             and 'error' not in r['pg']}
     series = []

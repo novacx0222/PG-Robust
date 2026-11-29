@@ -26,7 +26,8 @@ hints).  A DIR containing {mode} gives every mode a directory of its own (e.g.
   notes.md      what was collected, with which binary, source commit, settings,
                 profiles and queries; a line per start and end of a run
   meta.jsonl    the command-line settings of every start
-A rerun skips the (mode, query) pairs already in hints.jsonl.
+A rerun skips the (mode, query) pairs already in hints.jsonl, except those with
+a tag error (--keep_errors: those too); the new line of a query is the one readers use.
 
 --from_plans: the same lines from a bench.py run's plan logs, without a server
 (run 0 of each tag; a tag whose plan was reused from another tag of the same shape
@@ -310,14 +311,16 @@ def notes_end(d, n, errors, unstable, hours):
                 f"{unstable} unstable plans\n")
 
 
-def load_done(out):
-    done = set()
+def load_done(out, redo_errors=False):
+    """the (mode, query) pairs in hints.jsonl; with redo_errors not those whose last line has a tag error
+    (a rerun plans them again and appends a line: readers take the last line of a query)"""
+    err = {}
     if os.path.exists(f'{out}/hints.jsonl'):
         for line in open(f'{out}/hints.jsonl'):
             if line.strip():
                 r = json.loads(line)
-                done.add(f"{r['mode']}|{r['query']}")
-    return done
+                err[f"{r['mode']}|{r['query']}"] = any(isinstance(v, dict) and 'error' in v for v in r.values())
+    return {k for k, e in err.items() if not (redo_errors and e)}
 
 
 def tags_of(mode, args):
@@ -346,7 +349,7 @@ def collect(args):
             f.write(json.dumps(dict(vars(args), templates=','.join(temps), started=time.strftime('%F %T'),
                                     bin_dirs={x: m1m3.INSTALL[x] for x in modes})) + '\n')
         write_notes(d, m, args, work)
-        done |= load_done(d)
+        done |= load_done(d, not args.keep_errors)
         res[m] = open(f'{d}/hints.jsonl', 'a')
     todo_total = sum(1 for _, qs in work for m in modes for name, _ in qs if f'{m}|{name}' not in done)
     print(f'{sum(len(qs) for _, qs in work)} queries x modes {",".join(modes)}; {todo_total} (mode, query) pairs '
@@ -469,6 +472,8 @@ def main():
     ap.set_defaults(modes='m0,m1,m4', warmup=0, skip='7,19,24,29')
     ap.add_argument('--plan_repeat', type=int, default=3, help='EXPLAIN runs per tag; planning time = their median')
     ap.add_argument('--analyze', action='store_true', help='the first run is EXPLAIN ANALYZE (records exec_ms)')
+    ap.add_argument('--keep_errors', action='store_true', help='a rerun skips queries with tag errors too '
+                    '(default: plans them again)')
     ap.add_argument('--from_plans', help='a bench.py --out directory: hints from its plan logs, no server')
     args = ap.parse_args()
     m1m3.INSTALL.update({m: getattr(args, f'{m}_bin') for m in m1m3.MODES})
