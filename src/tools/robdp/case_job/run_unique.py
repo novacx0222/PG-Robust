@@ -171,14 +171,7 @@ def write_notes(args, tasks, problems, todo):
 
 
 def load_results(out):
-    res = {}
-    f = f'{out}/results.jsonl'
-    if os.path.exists(f):
-        for line in open(f):
-            if line.strip():
-                r = json.loads(line)
-                res[r['id']] = r
-    return res
+    return {r['id']: r for r in bench.jsonl(f'{out}/results.jsonl')}
 
 
 def run(args, tasks, problems):
@@ -206,7 +199,7 @@ def run(args, tasks, problems):
     srv.use('m0')
     executed = {(r['query'], r['hint']): r['id'] for r in done.values() if 'exec_ms' in r and not r.get('reused_from')}
     tmo = bench.timeout_ms(args.timeout)
-    out = open(f'{args.out}/results.jsonl', 'a')
+    out = bench.open_append(f'{args.out}/results.jsonl')
     t0, n, ran = time.time(), 0, 0
     for x in tasks:
         if x['id'] in done:

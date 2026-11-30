@@ -17,7 +17,9 @@ overrides:
     server's memory; it does not enter plan costs);
   - shared_preload_libraries = '' for a binary without pg_hint_plan (m1, m4:
     planning only, the plans run later on m0 with pg_hint_plan).
-Every statement also sets max_parallel_workers_per_gather = --parallel (as bench.py).
+Every statement also sets max_parallel_workers_per_gather = --parallel (as bench.py) and
+--base_gucs (default log_min_messages = fatal: no LOG lines of the robust planners in
+the server log, which v20's ProbNoPenalty writes by the gigabyte).
 The settings in effect (pg_settings) go to notes.md.
 
 Queries: per template the first --per test queries of <template>_testing.json
@@ -98,7 +100,9 @@ def main():
     ap.add_argument('--keep_errors', action='store_true', help='a rerun skips queries with tag errors too '
                     '(default: plans them again)')
     ap.add_argument('--dry_run', action='store_true', help='write the conf, start the server, print settings; no plans')
-    ap.set_defaults(skip='29', warmup=0, base_gucs='', modes=None)
+    # log_min_messages = fatal for the planning sessions: v20's ProbNoPenalty (robust_cover) logs every greedy
+    # step at LOG, with the statement, gigabytes on the JOB; plans do not depend on it
+    ap.set_defaults(skip='29', warmup=0, base_gucs='log_min_messages=fatal', modes=None)
     args = ap.parse_args()
     args.from_plans = None
     args.keep_leaked = not args.leak_filter

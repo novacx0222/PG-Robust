@@ -132,15 +132,35 @@ def run_query(srv, mode, t, name, sql, args, plans):
     return row
 
 
+def jsonl(path):
+    """the rows of a .jsonl file; a line that does not parse (cut off by a full disk or a kill) is skipped"""
+    if not os.path.exists(path):
+        return
+    for i, line in enumerate(open(path), 1):
+        if line.strip():
+            try:
+                yield json.loads(line)
+            except ValueError:
+                print(f'WARNING: {path}:{i}: not JSON (cut off?), skipped', file=sys.stderr)
+
+
+def open_append(path):
+    """open a .jsonl file for appending; a last line without its newline (a write cut off) is removed first,
+    so that the next line does not continue it"""
+    if os.path.exists(path) and os.path.getsize(path):
+        with open(path, 'rb+') as f:
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b'\n':
+                f.seek(0)
+                data = f.read()
+                keep = data.rfind(b'\n') + 1
+                f.truncate(keep)
+                print(f'WARNING: {path}: removed a cut-off last line ({len(data) - keep} bytes)', file=sys.stderr)
+    return open(path, 'a')
+
+
 def load_rows(out):
-    rows = {}
-    f = f'{out}/results.jsonl'
-    if os.path.exists(f):
-        for line in open(f):
-            if line.strip():
-                r = json.loads(line)
-                rows[f"{r['mode']}|{r['query']}"] = r
-    return rows
+    return {f"{r['mode']}|{r['query']}": r for r in jsonl(f'{out}/results.jsonl')}
 
 
 def gm(xs):
@@ -310,7 +330,7 @@ def main():
     srv = Server(args)
     plans = PlanLog(args.out, not args.no_plans)
     t0, done = time.time(), 0
-    res = open(f'{args.out}/results.jsonl', 'a')
+    res = open_append(f'{args.out}/results.jsonl')
     for t, qs in work:
         prof = f'{args.profiles}/{args.workload}/{t}'
         for mode in modes:

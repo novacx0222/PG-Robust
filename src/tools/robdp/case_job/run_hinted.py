@@ -180,10 +180,8 @@ class HintServer(Server):
 
 def load_hints(path):
     rows = collections.OrderedDict()
-    for line in open(path):
-        if line.strip():
-            r = json.loads(line)
-            rows[r['query']] = r
+    for r in bench.jsonl(path):
+        rows[r['query']] = r
     return rows
 
 
@@ -257,7 +255,7 @@ def run(args):
     srv.use('m0')
     r, _ = srv.hinted('SELECT 1', '/*+ SeqScan(x) */', False)   # pg_hint_plan loads?
     plans = bench.PlanLog(args.out, True)
-    res = open(f'{args.out}/results.jsonl', 'a')
+    res = bench.open_append(f'{args.out}/results.jsonl')
     tmo = bench.timeout_ms(args.timeout)
     t0, done = time.time(), 0
     for t, mode, qs in work:

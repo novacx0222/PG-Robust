@@ -324,13 +324,7 @@ def notes_end(d, n, errors, unstable, hours):
 
 def load_last(out):
     """the last hints.jsonl line of every (mode, query): {'mode|query': row}"""
-    last = {}
-    if os.path.exists(f'{out}/hints.jsonl'):
-        for line in open(f'{out}/hints.jsonl'):
-            if line.strip():
-                r = json.loads(line)
-                last[f"{r['mode']}|{r['query']}"] = r
-    return last
+    return {f"{r['mode']}|{r['query']}": r for r in bench.jsonl(f'{out}/hints.jsonl')}
 
 
 def missing_tags(row, tags, redo_errors):
@@ -341,12 +335,8 @@ def missing_tags(row, tags, redo_errors):
 def load_done(out, redo_errors=False):
     """the (mode, query) pairs in hints.jsonl; with redo_errors not those whose last line has a tag error
     (a rerun plans them again and appends a line: readers take the last line of a query)"""
-    err = {}
-    if os.path.exists(f'{out}/hints.jsonl'):
-        for line in open(f'{out}/hints.jsonl'):
-            if line.strip():
-                r = json.loads(line)
-                err[f"{r['mode']}|{r['query']}"] = any(isinstance(v, dict) and 'error' in v for v in r.values())
+    err = {f"{r['mode']}|{r['query']}": any(isinstance(v, dict) and 'error' in v for v in r.values())
+           for r in bench.jsonl(f'{out}/hints.jsonl')}
     return {k for k, e in err.items() if not (redo_errors and e)}
 
 
@@ -389,7 +379,7 @@ def collect(args):
                                     bin_dirs={x: m1m3.INSTALL[x] for x in modes})) + '\n')
         write_notes(d, m, args, work)
         last.update(load_last(d))
-        res[m] = open(f'{d}/hints.jsonl', 'a')
+        res[m] = bench.open_append(f'{d}/hints.jsonl')
     need = {f'{m}|{name}': missing_tags(last.get(f'{m}|{name}'), tags_of(m, args), not args.keep_errors)
             for _, qs in work for m in modes for name, _ in qs}
     todo_total = sum(1 for v in need.values() if v)
@@ -467,7 +457,7 @@ def from_plans(args):
             continue
         os.makedirs(outdir(args, mode), exist_ok=True)
         done = load_done(outdir(args, mode))
-        res = open(f'{outdir(args, mode)}/hints.jsonl', 'a')
+        res = bench.open_append(f'{outdir(args, mode)}/hints.jsonl')
         for fn in sorted(os.listdir(d)):
             first = {}
             for line in gzip.open(f'{d}/{fn}', 'rt'):
@@ -494,8 +484,33 @@ def from_plans(args):
     print(f'{n} (mode, query) lines added under {args.out}')
 
 
+def compact(d, drop):
+    """rewrite DIR/hints.jsonl with one line per (mode, query), its last, without the tags in drop (so that a
+    rerun plans them again); the old file stays as hints.jsonl.bak"""
+    path = f'{d}/hints.jsonl'
+    last = load_last(d)
+    n_drop = 0
+    with open(path + '.tmp', 'w') as f:
+        for r in last.values():
+            for g in drop:
+                n_drop += r.pop(g, None) is not None
+            f.write(json.dumps(r) + '\n')
+    os.replace(path, path + '.bak')
+    os.replace(path + '.tmp', path)
+    with open(f'{d}/notes.md', 'a') as f:
+        f.write(f"- {time.strftime('%F %T')} compacted hints.jsonl: {len(last)} queries"
+                + (f", dropped tags {','.join(drop)} ({n_drop} plans) to plan them again" if drop else '') + '\n')
+    print(f'{path}: {len(last)} lines (old file: {path}.bak); dropped {n_drop} tag plans ({",".join(drop) or "none"})')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    if '--compact' in sys.argv:
+        ap.add_argument('--compact', required=True, help='a plans directory with hints.jsonl, e.g. .../plans-1128/m1')
+        ap.add_argument('--drop_tags', default='', help='tags to remove, e.g. prob0 (a rerun plans them again)')
+        args = ap.parse_args()
+        compact(args.compact, [g for g in args.drop_tags.split(',') if g])
+        return
     if '--hint' in sys.argv:
         ap.add_argument('--hint', required=True)
         ap.add_argument('--rows', action='store_true')
