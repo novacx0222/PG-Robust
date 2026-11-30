@@ -29,7 +29,10 @@ stock PostgreSQL 16.2 with pg_hint_plan, under the paper's postgresql.conf.
    failed ones (--keep_errors: those too); a task cut off midway runs again.
    OUT/plans/<template>.jsonl.gz:
    the check and executed plans; OUT/notes.md.
-3. --report: every member gets its task's result, plan_ms from its collection
+   New --tags later: their plans join the tasks of the same (query, hint, shape),
+   which do not run again, or become new tasks; a new task whose executed hint
+   ran before for the query reuses those times.  Only the plans never run, run.
+3. --report: every member (of the latest tasks.jsonl) gets its task's result, plan_ms from its collection
    (the picking planner's planning time), total_ms = plan_ms + exec_ms; then
    run_hinted.py's report against m0's tag pg: match rates, exec and total speedups
    (geomean, > 1 = faster), sums, per template; plus how many plans were shared.
@@ -163,7 +166,8 @@ def write_notes(args, tasks, problems, todo):
                     "repair, shape_repair, tries, hint_report, hinted_plan_ms, exec_ms, runs, timeout, reused_from "
                     "(the task whose run it shares); or error\n"
                     "- `plans/<template>.jsonl.gz`: check (kind check) and executed (kind run) plans\n\n## Log\n\n")
-        f.write(f"- {time.strftime('%F %T')} start: {len(tasks)} tasks, {todo} to run\n")
+        f.write(f"- {time.strftime('%F %T')} start: modes {args.modes}, tags {args.tags}, {len(tasks)} tasks "
+                f"({sum(len(x['members']) for x in tasks)} (mode, tag) plans), {todo} to run\n")
 
 
 def load_results(out):
@@ -279,8 +283,18 @@ def plog(args, t, rec):
 
 def report(args):
     res = load_results(args.out)
+    # members from the latest tasks.jsonl: a task that ran earlier may have gained (mode, tag)s since (new tags
+    # whose plan is one that ran), its results line lists the members of its own run
+    members = {}
+    if os.path.exists(f'{args.out}/tasks.jsonl'):
+        for line in open(f'{args.out}/tasks.jsonl'):
+            x = json.loads(line)
+            members[x['id']] = x['members']
     rows = {}
     for r in res.values():
+        if members and r['id'] not in members:
+            continue          # not a task of the latest run (other --per / --tags)
+        r = dict(r, members=members.get(r['id'], r['members']))
         for m in r['members']:
             row = rows.setdefault(f"{m['mode']}|{r['query']}", dict(mode=m['mode'], query=r['query'],
                                                                      template=r['template']))
@@ -293,7 +307,9 @@ def report(args):
             if 'exec_ms' in d and d['plan_ms'] is not None:
                 d['total_ms'] = d['plan_ms'] + d['exec_ms']
             row[m['tag']] = d
-    pairs = sum(len(r['members']) for r in res.values())
+    if members:
+        res = {k: r for k, r in res.items() if k in members}
+    pairs = sum(len(members.get(r['id'], r['members'])) for r in res.values())
     ex = sum(1 for r in res.values() if 'exec_ms' in r and not r.get('reused_from'))
     print(f'{len(res)} tasks for {pairs} (mode, tag) plans; {ex} executed, '
           f'{sum(1 for r in res.values() if r.get("reused_from"))} reused, '

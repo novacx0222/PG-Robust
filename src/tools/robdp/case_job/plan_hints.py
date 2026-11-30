@@ -26,8 +26,9 @@ hints).  A DIR containing {mode} gives every mode a directory of its own (e.g.
   notes.md      what was collected, with which binary, source commit, settings,
                 profiles and queries; a line per start and end of a run
   meta.jsonl    the command-line settings of every start
-A rerun skips the (mode, query) pairs already in hints.jsonl, except those with
-a tag error (--keep_errors: those too); the new line of a query is the one readers use.
+A rerun plans, per (mode, query), only the tags hints.jsonl does not have yet
+(new --configs) or that failed (--keep_errors: not those); it appends a line with
+the old tags and the new ones, and readers take the last line of a query.
 
 --from_plans: the same lines from a bench.py run's plan logs, without a server
 (run 0 of each tag; a tag whose plan was reused from another tag of the same shape
@@ -257,9 +258,18 @@ def build_info(bindir):
 
 
 def write_notes(d, mode, args, work):
-    """notes.md: written on the first start, a line appended on every later one"""
+    """notes.md: written on the first start, a line appended on every later one (and the settings of a tag
+    the notes do not describe yet)"""
     first = not os.path.exists(f'{d}/notes.md')
+    known = '' if first else open(f'{d}/notes.md').read()
     with open(f'{d}/notes.md', 'a') as f:
+        if not first:
+            prof = f'{args.profiles}/{args.workload}/<template>'
+            for tag in tags_of(mode, args):
+                if f'tag `{tag}`' not in known:
+                    st = bench.tag_sets(mode, tag, prof, args).strip().replace('\n', ' ')
+                    f.write(f"- {time.strftime('%F %T')} new tag `{tag}`: {st}; first {args.per} test queries "
+                            f"per template\n")
         if first:
             b = build_info(m1m3.INSTALL[mode])
             fp = f'{args.profiles}/{args.workload}/stats_fingerprint.txt'
@@ -302,13 +312,30 @@ def write_notes(d, mode, args, work):
                     "cost, stable (same plan in every run), workers, warnings; or error\n"
                     "- `plans/<template>/<query>.<tag>.json`: EXPLAIN (SUMMARY, FORMAT JSON) output of the first run\n"
                     "- `meta.jsonl`: the command-line settings of every start\n\n## Runs\n\n")
-        f.write(f"- {time.strftime('%F %T')} start: {sum(len(qs) for _, qs in work)} queries, modes {args.modes}\n")
+        f.write(f"- {time.strftime('%F %T')} start: {sum(len(qs) for _, qs in work)} queries, modes {args.modes}, "
+                f"tags {','.join(tags_of(mode, args))}\n")
 
 
 def notes_end(d, n, errors, unstable, hours):
     with open(f'{d}/notes.md', 'a') as f:
         f.write(f"- {time.strftime('%F %T')} end: {n} queries planned in {hours:.2f} h; {errors} tag errors, "
                 f"{unstable} unstable plans\n")
+
+
+def load_last(out):
+    """the last hints.jsonl line of every (mode, query): {'mode|query': row}"""
+    last = {}
+    if os.path.exists(f'{out}/hints.jsonl'):
+        for line in open(f'{out}/hints.jsonl'):
+            if line.strip():
+                r = json.loads(line)
+                last[f"{r['mode']}|{r['query']}"] = r
+    return last
+
+
+def missing_tags(row, tags, redo_errors):
+    """the tags a query still needs: not planned yet, or (redo_errors) failed"""
+    return [g for g in tags if not isinstance((row or {}).get(g), dict) or (redo_errors and 'error' in row[g])]
 
 
 def load_done(out, redo_errors=False):
@@ -353,7 +380,7 @@ def collect(args):
         if not os.path.exists(f'{m1m3.INSTALL[m]}/postgres'):
             sys.exit(f'no {m} binaries in {m1m3.INSTALL[m]} (--{m}_bin)')
     check_profiles(args, modes, [t for t, _ in work])
-    done, res = set(), {}
+    last, res = {}, {}
     for m in modes:
         d = outdir(args, m)
         os.makedirs(d, exist_ok=True)
@@ -361,9 +388,11 @@ def collect(args):
             f.write(json.dumps(dict(vars(args), templates=','.join(temps), started=time.strftime('%F %T'),
                                     bin_dirs={x: m1m3.INSTALL[x] for x in modes})) + '\n')
         write_notes(d, m, args, work)
-        done |= load_done(d, not args.keep_errors)
+        last.update(load_last(d))
         res[m] = open(f'{d}/hints.jsonl', 'a')
-    todo_total = sum(1 for _, qs in work for m in modes for name, _ in qs if f'{m}|{name}' not in done)
+    need = {f'{m}|{name}': missing_tags(last.get(f'{m}|{name}'), tags_of(m, args), not args.keep_errors)
+            for _, qs in work for m in modes for name, _ in qs}
+    todo_total = sum(1 for v in need.values() if v)
     print(f'{sum(len(qs) for _, qs in work)} queries x modes {",".join(modes)}; {todo_total} (mode, query) pairs '
           f'to plan; hints in ' + ', '.join(f'{outdir(args, m)}/hints.jsonl' for m in modes), flush=True)
     srv = Server(args)
@@ -372,14 +401,15 @@ def collect(args):
     for t, qs in work:
         prof = f'{args.profiles}/{args.workload}/{t}'
         for mode in modes:
-            todo = [(name, sql) for name, sql in qs if f'{mode}|{name}' not in done]
+            todo = [(name, sql) for name, sql in qs if need[f'{mode}|{name}']]
             if not todo:
                 continue
             srv.use(mode)
             d_out = outdir(args, mode)
             for name, sql in todo:
-                row = dict(mode=mode, query=name, template=t)
-                for tag in tags_of(mode, args):
+                # the line carries the tags planned before too: readers take the last line of a query
+                row = dict(last.get(f'{mode}|{name}') or dict(mode=mode, query=name, template=t))
+                for tag in need[f'{mode}|{name}']:
                     try:
                         st = bench.tag_sets(mode, tag, prof, args)
                         for _ in range(args.warmup):
@@ -415,7 +445,7 @@ def collect(args):
                 eta = el / n * (todo_total - n)
                 cells = ' | '.join(f"{k} {v['plan_ms']:.0f}ms{'' if v['stable'] else ' UNSTABLE'}"
                                    if 'plan_ms' in v else f"{k} ERR {v['error'][-80:]!r}"
-                                   for k, v in row.items() if isinstance(v, dict))
+                                   for k, v in row.items() if isinstance(v, dict) and k in need[f'{mode}|{name}'])
                 print('%s %-16s %5d/%d %s ETA %dh%02dm | %s' % (mode, name, n, todo_total,
                                                              time.strftime('%H:%M:%S', time.gmtime(el)),
                                                              eta // 3600, eta % 3600 // 60, cells), flush=True)

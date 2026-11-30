@@ -68,7 +68,8 @@ TEMPLATES = ','.join(str(t) for t in range(1, 34) if t != 29)   # 29: its releas
 LOCAL16 = '1,2,3,4,5,11,12,13,14,21,22,23,27,28,32,33'   # the templates of the laptop's 14-table imdb
 # name: (main objective, retain strategy, retain_path_limit, add_path_limit), as case_job/ep8.py
 CONFIGS = {'cost0': (3, 0, 0, 1), 'cost8': (3, 0, 0, 8), 'pen0': (1, 0, 0, 1),
-           'pen8': (1, 1, 8, 1), 'mix8': (1, 14, 8, 1)}
+           'pen8': (1, 1, 8, 1), 'mix8': (1, 14, 8, 1),
+           'prob0': (6, 0, 0, 1)}   # objective 6: ProbNoPenalty (m2: count of scenarios with a penalty)
 
 
 def norm(sql):
