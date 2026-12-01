@@ -2019,7 +2019,10 @@ create_gather_merge_path(PlannerInfo *root, RelOptInfo *rel, Path *subpath,
 
 	/* RobDP: upper-planning paths inherit the score of their input */
 	if (root->pass == 3)
+	{
 		pathnode->path.score = pathnode->subpath->score;
+		pathnode->path.score_obj = pathnode->subpath->score_obj;
+	}
 
 	return pathnode;
 }
@@ -2094,7 +2097,10 @@ create_gather_path(PlannerInfo *root, RelOptInfo *rel, Path *subpath,
 
 	/* RobDP: upper-planning paths inherit the score of their input */
 	if (root->pass == 3)
+	{
 		pathnode->path.score = pathnode->subpath->score;
+		pathnode->path.score_obj = pathnode->subpath->score_obj;
+	}
 
 	return pathnode;
 }
@@ -2824,7 +2830,10 @@ create_projection_path(PlannerInfo *root,
 
 	/* RobDP: upper-planning paths inherit the score of their input */
 	if (root->pass == 3)
+	{
 		pathnode->path.score = subpath->score;
+		pathnode->path.score_obj = subpath->score_obj;
+	}
 
 	return pathnode;
 }
@@ -3047,7 +3056,10 @@ create_incremental_sort_path(PlannerInfo *root,
 
 	/* RobDP: upper-planning paths inherit the score of their input */
 	if (root->pass == 3)
+	{
 		pathnode->path.score = subpath->score;
+		pathnode->path.score_obj = subpath->score_obj;
+	}
 
 	return sort;
 }
@@ -3094,7 +3106,10 @@ create_sort_path(PlannerInfo *root,
 
 	/* RobDP: upper-planning paths inherit the score of their input */
 	if (root->pass == 3)
+	{
 		pathnode->path.score = subpath->score;
+		pathnode->path.score_obj = subpath->score_obj;
+	}
 
 	return pathnode;
 }
@@ -3152,7 +3167,10 @@ create_group_path(PlannerInfo *root,
 
 	/* RobDP: upper-planning paths inherit the score of their input */
 	if (root->pass == 3)
+	{
 		pathnode->path.score = subpath->score;
+		pathnode->path.score_obj = subpath->score_obj;
+	}
 
 	return pathnode;
 }
@@ -3291,7 +3309,10 @@ create_agg_path(PlannerInfo *root,
 
 	/* RobDP: upper-planning paths inherit the score of their input */
 	if (root->pass == 3)
+	{
 		pathnode->path.score = subpath->score;
+		pathnode->path.score_obj = subpath->score_obj;
+	}
 
 	return pathnode;
 }

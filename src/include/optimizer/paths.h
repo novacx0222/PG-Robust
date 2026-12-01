@@ -31,6 +31,7 @@ extern PGDLLIMPORT int retain_path_limit;
 extern PGDLLIMPORT int main_objective_id;
 extern PGDLLIMPORT int retain_strategy_id;
 extern PGDLLIMPORT int final_score_id;
+extern PGDLLIMPORT char *score_filename;
 
 /* Hook for plugins to get control in set_rel_pathlist() */
 typedef void (*set_rel_pathlist_hook_type) (PlannerInfo *root,

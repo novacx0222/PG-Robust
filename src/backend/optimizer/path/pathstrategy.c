@@ -665,6 +665,31 @@ static bool fetch_cost_at(
 }
 
 /*
+ * robust_path_coverage
+ *	  Objective 6's score of one path: the number of samples whose total cost
+ *	  is within ROBUST_EPS_DEFAULT of the envelope, as step 3 of
+ *	  calc_robust_coverage computes it (without its LOG lines).  For
+ *	  score_filename.
+ */
+double
+robust_path_coverage(
+    const Path *path,
+    const double *min_envelope,
+    const int sample_count
+) {
+    int coverage = 0;
+
+    for (int s = 0; s < sample_count; s++) {
+        double v;
+        if (!fetch_cost_at(path, s, sample_count, &v))
+            continue;
+        if (covers_under_eps(v, min_envelope[s], ROBUST_EPS_DEFAULT))
+            coverage++;
+    }
+    return (double) coverage;
+}
+
+/*
  * calc_robust_coverage
  *
  * Greedy robust coverage with scoring:

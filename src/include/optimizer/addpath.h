@@ -31,6 +31,13 @@ set_path_score(
     int sample_count
 );
 
+void
+set_path_score_objectives(
+    const List *paths,
+    const double *min_envelope,
+    int sample_count
+);
+
 List *
 sort_pathlist_by_total_cost(
     List *pathlist

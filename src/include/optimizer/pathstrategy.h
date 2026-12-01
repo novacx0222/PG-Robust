@@ -67,6 +67,12 @@ extern void calc_expected_startup_cost(
     int sample_count
 );
 
+extern double robust_path_coverage(
+    const Path *path,
+    const double *min_envelope,
+    int sample_count
+);
+
 extern void calc_robust_coverage(
     const List *cand_list,
     PathRank *rank_arr,

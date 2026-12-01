@@ -51,6 +51,8 @@
 #include "optimizer/paramassign.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
+#include "optimizer/sample.h"
+#include "storage/fd.h"
 #include "optimizer/plancat.h"
 #include "optimizer/planmain.h"
 #include "optimizer/planner.h"
@@ -283,6 +285,83 @@ planner(Query *parse, const char *query_string, int cursorOptions,
 	return result;
 }
 
+/*
+ * RobDP: a JSON number, or null for NaN and infinities
+ */
+static void
+score_json_number(StringInfo buf, double v)
+{
+	if (isnan(v) || isinf(v))
+		appendStringInfoString(buf, "null");
+	else
+		appendStringInfo(buf, "%.17g", v);
+}
+
+/*
+ * save_best_path_score
+ *	  RobDP (score_filename; v20's function of the same name wrote
+ *	  "Best path score: %f"): append one JSON line for the top-level plan's
+ *	  path.  "score" is its Path.score, the final_score_id objective of the
+ *	  top-level join path it is built on, against the pass-1 envelope; "obj"
+ *	  the values of objectives 0..6 of that join path (null: needs the
+ *	  envelope, which pass 1 did not build).  Both are null when the path
+ *	  carries no score (not robust planning, no join, or an upper path that
+ *	  does not copy the score).  Upper paths are not costed per sample in v20.
+ */
+static void
+save_best_path_score(const Path *best_path)
+{
+	StringInfoData buf;
+	FILE	   *fp;
+
+	initStringInfo(&buf);
+	appendStringInfo(&buf, "{\"impl\":\"v20\",\"enable_rows_dist\":%s,"
+					 "\"main_objective_id\":%d,\"retain_strategy_id\":%d,"
+					 "\"add_path_limit\":%d,\"retain_path_limit\":%d,"
+					 "\"final_score_id\":%d,\"n\":%d,\"level\":\"top_join\",\"score\":",
+					 enable_rows_dist ? "true" : "false",
+					 main_objective_id, retain_strategy_id, add_path_limit,
+					 retain_path_limit, final_score_id, error_sample_count);
+	if (best_path->score_obj != NULL)
+		score_json_number(&buf, best_path->score);
+	else
+		appendStringInfoString(&buf, "null");
+	appendStringInfoString(&buf, ",\"point_cost\":");
+	score_json_number(&buf, best_path->total_cost);
+	appendStringInfoString(&buf, ",\"obj\":");
+	if (best_path->score_obj != NULL)
+	{
+		appendStringInfoChar(&buf, '{');
+		for (int id = 0; id < ROBUST_SCORE_NOBJ; id++)
+		{
+			appendStringInfo(&buf, "%s\"%d\":", id > 0 ? "," : "", id);
+			score_json_number(&buf, best_path->score_obj[id]);
+		}
+		appendStringInfoChar(&buf, '}');
+	}
+	else
+		appendStringInfoString(&buf, "null");
+	appendStringInfoString(&buf, "}\n");
+
+	fp = AllocateFile(score_filename, "a");
+	if (fp == NULL)
+		ereport(WARNING,
+				(errcode_for_file_access(),
+				 errmsg("could not open score file \"%s\": %m", score_filename)));
+	else
+	{
+		if (fwrite(buf.data, 1, buf.len, fp) != (size_t) buf.len)
+			ereport(WARNING,
+					(errcode_for_file_access(),
+					 errmsg("could not write score file \"%s\": %m", score_filename)));
+		if (FreeFile(fp) != 0)
+			ereport(WARNING,
+					(errcode_for_file_access(),
+					 errmsg("could not close score file \"%s\": %m", score_filename)));
+	}
+	pfree(buf.data);
+}
+
 PlannedStmt *
 standard_planner(Query *parse, const char *query_string, int cursorOptions,
 				 ParamListInfo boundParams)
@@ -417,6 +496,8 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	/* Select best Path and turn it into a Plan */
 	final_rel = fetch_upper_rel(root, UPPERREL_FINAL, NULL);
 	best_path = get_cheapest_fractional_path(final_rel, tuple_fraction);
+	if (score_filename != NULL && score_filename[0] != '\0')
+		save_best_path_score(best_path);
 
 	top_plan = create_plan(root, best_path);
 

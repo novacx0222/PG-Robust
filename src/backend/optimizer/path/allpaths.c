@@ -98,12 +98,17 @@ int			min_parallel_index_scan_size;
  *		of the ones the main objective dropped (not at the top level)
  * final_score_id: objective whose value is stored as Path.score for the
  *		top-level paths
+ * score_filename: when not empty, standard_planner appends to this file one
+ *		JSON line per query with the score of the plan's path (as v20's
+ *		save_best_path_score, which wrote "Best path score: %f") and the
+ *		values of objectives 0..6 (set_path_score_objectives)
  */
 int			add_path_limit = 1;
 int			retain_path_limit = 1;
 int			main_objective_id = 0;
 int			retain_strategy_id = 0;
 int			final_score_id = 0;
+char	   *score_filename = NULL;
 
 /* Hook for plugins to get control in set_rel_pathlist() */
 set_rel_pathlist_hook_type set_rel_pathlist_hook = NULL;
@@ -4125,6 +4130,15 @@ robust_join_search(PlannerInfo *root, int levels_needed, List *initial_rels)
 				set_path_score(rel->partial_pathlist, min_envelope_sample,
 							   path_strategy_funcs[final_score_id],
 							   error_sample_count);
+				if (score_filename != NULL && score_filename[0] != '\0')
+				{
+					set_path_score_objectives(rel->pathlist,
+											  min_envelope_sample,
+											  error_sample_count);
+					set_path_score_objectives(rel->partial_pathlist,
+											  min_envelope_sample,
+											  error_sample_count);
+				}
 			}
 
 			/* The rest is as in standard_join_search */

@@ -1679,12 +1679,20 @@ typedef struct Path
 	 * RobDP: per-error-sample versions of rows, startup_cost and total_cost
 	 * (length 1 or error_sample_count; NULL if the path was costed without
 	 * samples), and the objective score assigned by the robust selection.
+	 * score_obj: for the paths of the top-level join relation, the values of
+	 * objectives 0..ROBUST_SCORE_NOBJ-1 (NaN when one needs the pass-1
+	 * envelope and there is none; set_path_score_objectives); copied up with
+	 * score, NULL elsewhere.  score_filename writes them.
 	 */
 	Sample	   *rows_sample pg_node_attr(read_write_ignore);
 	Sample	   *startup_cost_sample pg_node_attr(read_write_ignore);
 	Sample	   *total_cost_sample pg_node_attr(read_write_ignore);
 	double		score;
+	double	   *score_obj pg_node_attr(read_write_ignore);
 } Path;
+
+/* RobDP: objectives 0..6 in Path.score_obj */
+#define ROBUST_SCORE_NOBJ 7
 
 /* Macro for extracting a path's parameterization relids; beware double eval */
 #define PATH_REQ_OUTER(path)  \

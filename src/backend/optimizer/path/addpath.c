@@ -13,6 +13,7 @@
 
 #include "optimizer/addpath.h"
 #include "optimizer/pathstrategy.h"
+#include "utils/float.h"
 #include <float.h>
 
 /* Forward Declarations (opaque to this file) */
@@ -1130,6 +1131,49 @@ set_path_score(
  *
  * Returns a new List with the same Path* pointers in sorted order.
  */
+/*
+ * set_path_score_objectives
+ *	  RobDP: store in path->score_obj the values of objectives 0..6 of each
+ *	  path (v20's strategy functions against min_envelope, as the selection
+ *	  computes them), for score_filename.  The objectives that need the
+ *	  envelope (0, 1, 6) are NaN without one (pass 1 did not run: no
+ *	  objective in use needed it).  Called for the top-level join relation.
+ */
+void
+set_path_score_objectives(
+    const List *paths,
+    const double *min_envelope,
+    const int sample_count
+) {
+    ListCell *lc;
+
+    foreach(lc, paths) {
+        Path *path = (Path *) lfirst(lc);
+        double *v;
+
+        if (path->startup_cost_sample == NULL || path->total_cost_sample == NULL)
+            continue;
+        v = palloc(sizeof(double) * ROBUST_SCORE_NOBJ);
+        for (int id = 0; id < ROBUST_SCORE_NOBJ; id++) {
+            bool needs_envelope = (id == 0 || id == 1 || id == 6);
+
+            if (needs_envelope && min_envelope == NULL)
+                v[id] = get_float8_nan();
+            else if (id == 6)
+                v[id] = robust_path_coverage(path, min_envelope, sample_count);
+            else {
+                PathRank rank;
+                List *one = list_make1(path);
+
+                path_strategy_funcs[id](one, &rank, min_envelope, sample_count);
+                v[id] = rank.score;
+                list_free(one);
+            }
+        }
+        path->score_obj = v;
+    }
+}
+
 List *
 sort_pathlist_by_total_cost(List *pathlist) {
     if (pathlist == NIL) {
