@@ -24,6 +24,7 @@ int			error_sample_seed = 42;
 int			error_bin_count = 1;
 double		error_sample_kde_bandwidth = 0.0;
 char	   *error_profile_path = NULL;
+char	   *score_filename = NULL;
 bool		robust_debug_dump = false;
 bool		robust_search = true;
 bool		robust_envelope = true;

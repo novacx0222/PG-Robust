@@ -5,6 +5,7 @@
         [--profiles DIR] [--workload cardinality] [--templates 1,2,...] [--skip 29]
         [--per 200] [--leak_filter] [--configs cost0,pen8] [--parallel 4]
         [--set shared_buffers=2GB,...] [--analyze] [--bin DIR] [--dry_run]
+        [--no_scores | --scores_only]
 
 Server: the server on --pgdata is (re)started with the --pg binary and
 -c config_file=DIR/conf/<pg>.conf, a file that includes a copy of --conf and then
@@ -31,6 +32,10 @@ robust configurations --configs on the error profiles --profiles/<workload>/<t>/
 Output, DIR/<pg>/ (plan_hints.py): hints.jsonl, plans/<template>/<query>.<tag>.json,
 meta.jsonl, notes.md.  Resumable: a rerun skips the queries already in hints.jsonl,
 except those with an error (a server restart, an OOM): it plans them again.
+Scores: binaries with score_filename (m1, m4 built after 2026-11-30) also write the
+plan's score per EXPLAIN to scores/<template>/<query>.<tag>.jsonl, and hints.jsonl
+gets it per tag (score, score_stable).  --scores_only adds the scores of the plans
+already collected (one EXPLAIN each, score_shape_match checks it is the same plan).
 """
 import argparse
 import copy
@@ -100,6 +105,7 @@ def main():
     ap.add_argument('--keep_errors', action='store_true', help='a rerun skips queries with tag errors too '
                     '(default: plans them again)')
     ap.add_argument('--dry_run', action='store_true', help='write the conf, start the server, print settings; no plans')
+    plan_hints.add_score_args(ap)
     # log_min_messages = fatal for the planning sessions: v20's ProbNoPenalty (robust_cover) logs every greedy
     # step at LOG, with the statement, gigabytes on the JOB; plans do not depend on it
     ap.set_defaults(skip='29', warmup=0, base_gucs='log_min_messages=fatal', modes=None)

@@ -4851,6 +4851,18 @@ struct config_string ConfigureNamesString[] =
 		NULL, NULL, NULL
 	},
 
+	{
+		{"score_filename", PGC_SUSET, DEVELOPER_OPTIONS,
+			gettext_noop("Sets the file RobDP appends each query's plan score to."),
+			gettext_noop("One JSON line per planned query (robust_select_final_write); "
+						 "empty: none."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&score_filename,
+		"",
+		NULL, NULL, NULL
+	},
+
 	/* End-of-list marker */
 	{
 		{NULL, 0, 0, NULL, NULL}, NULL, NULL, NULL, NULL, NULL

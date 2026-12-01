@@ -30,6 +30,15 @@ A rerun plans, per (mode, query), only the tags hints.jsonl does not have yet
 (new --configs) or that failed (--keep_errors: not those); it appends a line with
 the old tags and the new ones, and readers take the last line of a query.
 
+Scores: with binaries that have the score_filename GUC (m1 and m4 from 2026-11-30),
+every EXPLAIN of a robust tag appends the plan's score to
+scores/<template>/<query>.<tag>.jsonl (one JSON line per run), and the tag's entry
+in hints.jsonl gets score (the last line: score by the main objective, obj = the
+scores by objectives 0..6 (m4: and 8), point_cost, level: m1 top_join / m4 final)
+and score_stable (the same score in every run).  --no_scores: none.
+--scores_only: no new plans; one EXPLAIN per planned tag without a score, which
+gets score and score_shape_match (the plan of this EXPLAIN has the saved shape).
+
 --from_plans: the same lines from a bench.py run's plan logs, without a server
 (run 0 of each tag; a tag whose plan was reused from another tag of the same shape
 takes that tag's plan, from_tag says which).  --hint: print the hint of one plan
@@ -309,8 +318,11 @@ def write_notes(d, mode, args, work):
                     "comment), hint_rows (the same plus Rows hints with this planner's join estimates), hint_rows_div (Rows with a partial "
                     "node's 1 row times the parallel divisor), core "
                     "(joins/scans/methods/indexes, for checking a hinted plan), shape, plan_ms (median), plan_runs, "
-                    "cost, stable (same plan in every run), workers, warnings; or error\n"
+                    "cost, stable (same plan in every run), workers, warnings, score, score_stable; or error\n"
                     "- `plans/<template>/<query>.<tag>.json`: EXPLAIN (SUMMARY, FORMAT JSON) output of the first run\n"
+                    "- `scores/<template>/<query>.<tag>.jsonl`: the planner's score of the plan, one line per EXPLAIN "
+                    "(score_filename): score (main objective), obj (objectives 0..6, m4 also 8), point_cost, "
+                    "level (m1: the top join relation against the pass-1 envelope; m4: the final relation)\n"
                     "- `meta.jsonl`: the command-line settings of every start\n\n## Runs\n\n")
         f.write(f"- {time.strftime('%F %T')} start: {sum(len(qs) for _, qs in work)} queries, modes {args.modes}, "
                 f"tags {','.join(tags_of(mode, args))}\n")
@@ -338,6 +350,32 @@ def load_done(out, redo_errors=False):
     err = {f"{r['mode']}|{r['query']}": any(isinstance(v, dict) and 'error' in v for v in r.values())
            for r in bench.jsonl(f'{out}/hints.jsonl')}
     return {k for k, e in err.items() if not (redo_errors and e)}
+
+
+def score_tags(row, tags):
+    """--scores_only: the planned tags of a query without a score"""
+    return [g for g in tags if isinstance((row or {}).get(g), dict) and 'error' not in row[g] and 'score' not in row[g]]
+
+
+def has_score_guc(srv):
+    r = srv.psql("SELECT count(*) FROM pg_settings WHERE name = 'score_filename';")
+    return r.returncode == 0 and r.stdout.strip() == '1'
+
+
+def score_file(d, t, name, tag):
+    """scores/<template>/<query>.<tag>.jsonl, emptied"""
+    os.makedirs(f'{d}/scores/{t}', exist_ok=True)
+    f = os.path.abspath(f'{d}/scores/{t}/{name}.{tag}.jsonl')
+    open(f, 'w').close()
+    return f
+
+
+def read_scores(f):
+    """(the last score line, the same score in every line) of a score file"""
+    recs = [json.loads(x) for x in open(f) if x.strip()]
+    if not recs:
+        raise RuntimeError(f'no score line in {f}')
+    return recs[-1], len({json.dumps(r, sort_keys=True) for r in recs}) == 1
 
 
 def tags_of(mode, args):
@@ -380,8 +418,13 @@ def collect(args):
         write_notes(d, m, args, work)
         last.update(load_last(d))
         res[m] = bench.open_append(f'{d}/hints.jsonl')
-    need = {f'{m}|{name}': missing_tags(last.get(f'{m}|{name}'), tags_of(m, args), not args.keep_errors)
-            for _, qs in work for m in modes for name, _ in qs}
+    scores_only = getattr(args, 'scores_only', False)
+    if scores_only:
+        need = {f'{m}|{name}': score_tags(last.get(f'{m}|{name}'), [g for g in tags_of(m, args) if g != 'pg'])
+                for _, qs in work for m in modes for name, _ in qs}
+    else:
+        need = {f'{m}|{name}': missing_tags(last.get(f'{m}|{name}'), tags_of(m, args), not args.keep_errors)
+                for _, qs in work for m in modes for name, _ in qs}
     todo_total = sum(1 for v in need.values() if v)
     print(f'{sum(len(qs) for _, qs in work)} queries x modes {",".join(modes)}; {todo_total} (mode, query) pairs '
           f'to plan; hints in ' + ', '.join(f'{outdir(args, m)}/hints.jsonl' for m in modes), flush=True)
@@ -396,12 +439,26 @@ def collect(args):
                 continue
             srv.use(mode)
             d_out = outdir(args, mode)
+            scores = not getattr(args, 'no_scores', False) and has_score_guc(srv)
+            if scores_only and not scores:
+                sys.exit(f'--scores_only: the {mode} binaries in {m1m3.INSTALL[mode]} have no score_filename')
             for name, sql in todo:
                 # the line carries the tags planned before too: readers take the last line of a query
                 row = dict(last.get(f'{mode}|{name}') or dict(mode=mode, query=name, template=t))
                 for tag in need[f'{mode}|{name}']:
                     try:
                         st = bench.tag_sets(mode, tag, prof, args)
+                        sf = None
+                        if scores and tag != 'pg':
+                            sf = score_file(d_out, t, name, tag)
+                            st += f"SET score_filename = '{sf}';\n"
+                        if scores_only:
+                            p = srv.explain(sql, st, False)
+                            d = dict(row[tag])
+                            d['score'], _ = read_scores(sf)
+                            d['score_shape_match'] = shape(p['Plan']) == d['shape']
+                            row[tag] = d
+                            continue
                         for _ in range(args.warmup):
                             srv.explain(sql, st, False)
                         runs, shapes, d = [], set(), None
@@ -422,10 +479,15 @@ def collect(args):
                             runs.append(p['Planning Time'])
                             shapes.add(shape(p['Plan']))
                         d.update(plan_ms=statistics.median(runs), plan_runs=runs, stable=len(shapes) == 1)
+                        if sf:
+                            d['score'], d['score_stable'] = read_scores(sf)
                         row[tag] = d
                         stats[mode][2] += not d['stable']
                     except Exception as e:  # noqa: BLE001 (recorded per tag)
-                        row[tag] = dict(error=str(e)[-500:])
+                        if scores_only:   # keep the plan; a rerun tries the score again
+                            row[tag] = dict(row[tag], score_error=str(e)[-500:])
+                        else:
+                            row[tag] = dict(error=str(e)[-500:])
                         stats[mode][1] += 1
                 res[mode].write(json.dumps(row) + '\n')
                 res[mode].flush()
@@ -433,7 +495,10 @@ def collect(args):
                 n += 1
                 el = time.time() - t0
                 eta = el / n * (todo_total - n)
-                cells = ' | '.join(f"{k} {v['plan_ms']:.0f}ms{'' if v['stable'] else ' UNSTABLE'}"
+                cells = ' | '.join((f"{k} score {v['score']['score']:.6g}{'' if v.get('score_shape_match') else ' OTHER PLAN'}"
+                                    if scores_only and 'score' in v and v['score'].get('score') is not None else
+                                    f"{k} {v['plan_ms']:.0f}ms{'' if v['stable'] else ' UNSTABLE'}"
+                                    + (f" score {v['score']['score']:.6g}" if (v.get('score') or {}).get('score') is not None else ''))
                                    if 'plan_ms' in v else f"{k} ERR {v['error'][-80:]!r}"
                                    for k, v in row.items() if isinstance(v, dict) and k in need[f'{mode}|{name}'])
                 print('%s %-16s %5d/%d %s ETA %dh%02dm | %s' % (mode, name, n, todo_total,
@@ -503,6 +568,12 @@ def compact(d, drop):
     print(f'{path}: {len(last)} lines (old file: {path}.bak); dropped {n_drop} tag plans ({",".join(drop) or "none"})')
 
 
+def add_score_args(ap):
+    ap.add_argument('--no_scores', action='store_true', help='do not record the planner\'s score (score_filename)')
+    ap.add_argument('--scores_only', action='store_true', help='no new plans: one EXPLAIN per planned tag without a '
+                    'score records its score (binaries with score_filename)')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     if '--compact' in sys.argv:
@@ -530,6 +601,7 @@ def main():
     ap.add_argument('--keep_errors', action='store_true', help='a rerun skips queries with tag errors too '
                     '(default: plans them again)')
     ap.add_argument('--from_plans', help='a bench.py --out directory: hints from its plan logs, no server')
+    add_score_args(ap)
     args = ap.parse_args()
     m1m3.INSTALL.update({m: getattr(args, f'{m}_bin') for m in m1m3.MODES})
     for c in args.configs.split(','):

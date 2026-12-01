@@ -170,5 +170,7 @@ extern int	robust_select_compare(Path *path1, Path *path2,
 extern void robust_select_score_rel(PlannerInfo *root, RelOptInfo *rel);
 extern Path *robust_select_final(RelOptInfo *rel, double tuple_fraction,
 								 Path *pg);
+extern void robust_select_final_write(RelOptInfo *rel, double tuple_fraction,
+									  Path *chosen);
 
 #endif							/* ROBUSTSELECT_H */

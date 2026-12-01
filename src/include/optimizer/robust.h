@@ -26,6 +26,7 @@ extern PGDLLIMPORT int error_sample_seed;
 extern PGDLLIMPORT int error_bin_count;
 extern PGDLLIMPORT double error_sample_kde_bandwidth;
 extern PGDLLIMPORT char *error_profile_path;
+extern PGDLLIMPORT char *score_filename;
 extern PGDLLIMPORT bool robust_debug_dump;
 extern PGDLLIMPORT bool robust_search;
 extern PGDLLIMPORT bool robust_envelope;

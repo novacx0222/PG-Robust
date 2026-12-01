@@ -455,6 +455,9 @@ standard_planner_internal(Query *parse, const char *query_string,
 	/* Select best Path and turn it into a Plan */
 	final_rel = fetch_upper_rel(root, UPPERREL_FINAL, NULL);
 	best_path = get_cheapest_fractional_path(final_rel, tuple_fraction);
+	/* RobDP: the plan's score, one JSON line per query (score_filename) */
+	if (score_filename != NULL && score_filename[0] != '\0')
+		robust_select_final_write(final_rel, tuple_fraction, best_path);
 
 	top_plan = create_plan(root, best_path);
 

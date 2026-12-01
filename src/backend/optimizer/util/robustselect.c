@@ -24,6 +24,7 @@
 #include "optimizer/robustcost.h"
 #include "optimizer/robustsearch.h"
 #include "optimizer/robustselect.h"
+#include "storage/fd.h"
 #include "utils/guc.h"
 #include "utils/json.h"
 #include "utils/memutils.h"
@@ -1954,4 +1955,137 @@ robust_select_final(RelOptInfo *rel, double tuple_fraction, Path *pg)
 	pfree(c);
 	pfree(env);
 	return chosen;
+}
+
+/*
+ * The score of a path of the final relation by objective 'id', as
+ * robust_select_final computes it: the loss of F(s) against env[s].
+ */
+static double
+final_score(int id, Path *path, double tuple_fraction, const double *env)
+{
+	const RobustPathCost *rc = path->robust;
+	int			N = error_sample_count;
+	Loss		loss = objective_loss(id);
+	double		x[ROBUST_MAX_SAMPLES];
+
+	if (loss == LOSS_POINT)
+		return fractional_point(path, tuple_fraction);
+	for (int s = 0; s < N; s++)
+		x[s] = loss_at(loss, fractional_at(path, tuple_fraction, s),
+					   at(rc ? rc->startup : NULL, path->startup_cost, s),
+					   env[s]);
+	return aggregate(objective_agg(id), x, N);
+}
+
+/* A JSON number, null for NaN and infinities */
+static void
+json_number_or_null(StringInfo buf, double v)
+{
+	if (isnan(v) || isinf(v))
+		appendStringInfoString(buf, "null");
+	else
+		appendStringInfo(buf, "%.17g", v);
+}
+
+/*
+ * robust_select_final_write
+ *		score_filename: append one JSON line for the path of the top query
+ *		level's final relation that the plan is made from.  "score" is its
+ *		score by the main objective, as robust_select_final chose it (the
+ *		loss of F(s), the cost of fetching tuple_fraction of its rows, against
+ *		the cheapest F(s) of the relation's paths); "obj" its scores by
+ *		objectives 0..6 and 8 the same way; "point_cost" its point F.
+ *		score and obj are null when robust selection is off or no path of the
+ *		relation has vectors (PostgreSQL's choice stands).
+ */
+void
+robust_select_final_write(RelOptInfo *rel, double tuple_fraction, Path *chosen)
+{
+	static const int ids[] = {0, 1, 2, 3, 4, 5, 6, 8};
+	int			N = error_sample_count;
+	bool		vectors = false;
+	double	   *env = NULL;
+	StringInfoData buf;
+	FILE	   *fp;
+	ListCell   *lc;
+
+	if (enable_rows_dist && robust_search && robust_select)
+	{
+		foreach(lc, rel->pathlist)
+			vectors |= has_vectors((Path *) lfirst(lc));
+	}
+	if (vectors)
+	{
+		env = palloc(sizeof(double) * N);
+		for (int s = 0; s < N; s++)
+			env[s] = NAN;
+		foreach(lc, rel->pathlist)
+		{
+			Path	   *path = (Path *) lfirst(lc);
+
+			for (int s = 0; s < N; s++)
+			{
+				double		f = fractional_at(path, tuple_fraction, s);
+
+				if (isnan(env[s]) || f < env[s])
+					env[s] = f;
+			}
+		}
+	}
+
+	initStringInfo(&buf);
+	appendStringInfo(&buf, "{\"impl\":\"m2\",\"enable_rows_dist\":%s,"
+					 "\"main_objective_id\":%d,\"retain_strategy_id\":%d,"
+					 "\"add_path_limit\":%d,\"retain_path_limit\":%d,"
+					 "\"n\":%d,\"level\":\"final\",\"tau\":",
+					 enable_rows_dist ? "true" : "false",
+					 main_objective_id, retain_strategy_id, add_path_limit,
+					 retain_path_limit, N);
+	json_number_or_null(&buf, robust_penalty_tau);
+	appendStringInfo(&buf, ",\"tuple_fraction\":");
+	json_number_or_null(&buf, tuple_fraction);
+	appendStringInfo(&buf, ",\"candidates\":%d,\"score\":", list_length(rel->pathlist));
+	if (vectors)
+		json_number_or_null(&buf, final_score(main_objective_id, chosen,
+											  tuple_fraction, env));
+	else
+		appendStringInfoString(&buf, "null");
+	appendStringInfoString(&buf, ",\"point_cost\":");
+	json_number_or_null(&buf, fractional_point(chosen, tuple_fraction));
+	appendStringInfoString(&buf, ",\"obj\":");
+	if (vectors)
+	{
+		appendStringInfoChar(&buf, '{');
+		for (int i = 0; i < lengthof(ids); i++)
+		{
+			appendStringInfo(&buf, "%s\"%d\":", i > 0 ? "," : "", ids[i]);
+			json_number_or_null(&buf, final_score(ids[i], chosen,
+												  tuple_fraction, env));
+		}
+		appendStringInfoChar(&buf, '}');
+	}
+	else
+		appendStringInfoString(&buf, "null");
+	appendStringInfoString(&buf, "}\n");
+
+	fp = AllocateFile(score_filename, "a");
+	if (fp == NULL)
+		ereport(WARNING,
+				(errcode_for_file_access(),
+				 errmsg("could not open score file \"%s\": %m", score_filename)));
+	else
+	{
+		if (fwrite(buf.data, 1, buf.len, fp) != (size_t) buf.len)
+			ereport(WARNING,
+					(errcode_for_file_access(),
+					 errmsg("could not write score file \"%s\": %m", score_filename)));
+		if (FreeFile(fp) != 0)
+			ereport(WARNING,
+					(errcode_for_file_access(),
+					 errmsg("could not close score file \"%s\": %m", score_filename)));
+	}
+	pfree(buf.data);
+	if (env)
+		pfree(env);
 }
