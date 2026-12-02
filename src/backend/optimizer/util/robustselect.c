@@ -1988,6 +1988,138 @@ json_number_or_null(StringInfo buf, double v)
 		appendStringInfo(buf, "%.17g", v);
 }
 
+/* The objectives score_filename writes, besides the main one */
+static const int score_ids[] = {0, 1, 2, 3, 4, 5, 6, 8};
+
+/* The scores of a path kept at the top of the join search (NaN: null) */
+typedef struct RobustTopScore
+{
+	bool		have;			/* the relation kept such a path */
+	double		main;
+	double		obj[lengthof(score_ids)];
+} RobustTopScore;
+
+typedef struct RobustTopScores
+{
+	RobustTopScore complete;	/* against C*(s) */
+	RobustTopScore partial;		/* against C*_p(s), per worker */
+	int			partial_filled; /* scenarios C*_p took from C* */
+} RobustTopScores;
+
+/*
+ * A path's scores against env: NaN for an objective that needs an envelope
+ * when there is none or it lacks a scenario.
+ */
+static void
+top_score(RobustTopScore *t, Path *path, const double *env)
+{
+	bool		have_env = env != NULL;
+
+	t->have = path != NULL;
+	for (int s = 0; have_env && s < error_sample_count; s++)
+		have_env = !isnan(env[s]);
+	t->main = NAN;
+	for (int i = 0; i < lengthof(score_ids); i++)
+		t->obj[i] = NAN;
+	if (path == NULL)
+		return;
+	if (have_env || !robust_objective_needs_envelope(main_objective_id))
+		t->main = objective(main_objective_id, path, have_env ? env : NULL);
+	for (int i = 0; i < lengthof(score_ids); i++)
+	{
+		if (have_env || !robust_objective_needs_envelope(score_ids[i]))
+			t->obj[i] = objective(score_ids[i], path, have_env ? env : NULL);
+	}
+}
+
+/*
+ * robust_select_save_top
+ *		The selection of the relation of all the query level's relations at
+ *		the top of the join search is done: score, for score_filename, the
+ *		complete and the partial path it kept first (the best by the main
+ *		objective), each against the relation's envelope of its kind, C*(s)
+ *		and C*_p(s) (none without the envelope rounds), which the settings
+ *		of a query share, and mark them (top_kind) so that the plan's can be
+ *		told.  A scenario C*_p lacks (every partial path of the round dropped
+ *		by add_partial_path_precheck, as a complete path cost no more, so
+ *		that no partial path there costs less than C*(s)) takes C*(s): a
+ *		bound that, unlike the cheapest candidate the selection fills it
+ *		with, does not depend on the settings.
+ */
+void
+robust_select_save_top(PlannerInfo *root, RelOptInfo *rel,
+					   const double *envelope, const double *partial_envelope)
+{
+	RobustTopScores *t;
+	Path	   *complete = rel->pathlist ? (Path *) linitial(rel->pathlist) : NULL;
+	Path	   *partial = rel->partial_pathlist ?
+		(Path *) linitial(rel->partial_pathlist) : NULL;
+	double		penv[ROBUST_MAX_SAMPLES];
+
+	t = MemoryContextAllocZero(GetMemoryChunkContext(root),
+							   sizeof(RobustTopScores));
+	top_score(&t->complete, complete, envelope);
+	if (envelope != NULL)
+	{
+		for (int s = 0; s < error_sample_count; s++)
+		{
+			penv[s] = partial_envelope ? partial_envelope[s] : NAN;
+			if (isnan(penv[s]))
+			{
+				penv[s] = envelope[s];
+				t->partial_filled++;
+			}
+		}
+	}
+	top_score(&t->partial, partial, envelope ? penv : NULL);
+	if (complete != NULL && complete->robust != NULL)
+		complete->robust->top_kind = 1;
+	if (partial != NULL && partial->robust != NULL)
+		partial->robust->top_kind = 2;
+	root->robust_top = t;
+}
+
+/* The top_kind of a path the plan of 'path' contains, 0 if none */
+static int
+plan_top_kind(Path *path)
+{
+	ListCell   *lc;
+
+	if (path == NULL)
+		return 0;
+	if (path->robust != NULL && path->robust->top_kind != 0)
+		return path->robust->top_kind;
+	foreach(lc, robust_path_children(path))
+	{
+		int			k = plan_top_kind((Path *) lfirst(lc));
+
+		if (k != 0)
+			return k;
+	}
+	return 0;
+}
+
+/* ,"score_<kind>":..,"obj_<kind>":{..}, all null without the path */
+static void
+write_top_scores(StringInfo buf, const char *kind, const RobustTopScore *t)
+{
+	appendStringInfo(buf, ",\"score_%s\":", kind);
+	json_number_or_null(buf, t->main);
+	appendStringInfo(buf, ",\"obj_%s\":", kind);
+	if (!t->have)
+	{
+		appendStringInfoString(buf, "null");
+		return;
+	}
+	appendStringInfoChar(buf, '{');
+	for (int i = 0; i < lengthof(score_ids); i++)
+	{
+		appendStringInfo(buf, "%s\"%d\":", i > 0 ? "," : "", score_ids[i]);
+		json_number_or_null(buf, t->obj[i]);
+	}
+	appendStringInfoChar(buf, '}');
+}
+
 /*
  * robust_select_final_write
  *		score_filename: append one JSON line for the path of the top query
@@ -1998,9 +2130,20 @@ json_number_or_null(StringInfo buf, double v)
  *		objectives 0..6 and 8 the same way; "point_cost" its point F.
  *		score and obj are null when robust selection is off or no path of the
  *		relation has vectors (PostgreSQL's choice stands).
+ *
+ *		When the join search selected (robust_select_save_top), the paths
+ *		kept at its top too, each against its own envelope, which the
+ *		settings of a query share: "score_complete" / "obj_complete" the
+ *		complete path's scores against C*(s), "score_partial" /
+ *		"obj_partial" the partial path's (per worker) against C*_p(s), null
+ *		without a partial path; "top_partial_filled" the scenarios C*_p took
+ *		from C*; "top_used" which of the two the plan is made from
+ *		("complete", "partial", null for neither).  The objectives that need
+ *		an envelope are null without the envelope rounds.
  */
 void
-robust_select_final_write(RelOptInfo *rel, double tuple_fraction, Path *chosen)
+robust_select_final_write(PlannerInfo *root, RelOptInfo *rel,
+						  double tuple_fraction, Path *chosen)
 {
 	static const int ids[] = {0, 1, 2, 3, 4, 5, 6, 8};
 	int			N = error_sample_count;
@@ -2067,6 +2210,18 @@ robust_select_final_write(RelOptInfo *rel, double tuple_fraction, Path *chosen)
 	}
 	else
 		appendStringInfoString(&buf, "null");
+
+	/* the top of the join search: its complete and its partial path */
+	if (vectors && root->robust_top != NULL)
+	{
+		int			k = plan_top_kind(chosen);
+
+		appendStringInfo(&buf, ",\"top_used\":%s,\"top_partial_filled\":%d",
+						 k == 1 ? "\"complete\"" : k == 2 ? "\"partial\"" : "null",
+						 root->robust_top->partial_filled);
+		write_top_scores(&buf, "complete", &root->robust_top->complete);
+		write_top_scores(&buf, "partial", &root->robust_top->partial);
+	}
 	appendStringInfoString(&buf, "}\n");
 
 	fp = AllocateFile(score_filename, "a");

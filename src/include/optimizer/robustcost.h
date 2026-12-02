@@ -154,6 +154,9 @@ typedef struct RobustPathCost
 								 * envelope */
 	double		mean_startup;	/* expected startup and total cost */
 	double		mean_total;
+	/* robust_select_save_top: 1 the complete, 2 the partial path kept first
+	 * at the top of the join search, 0 otherwise */
+	int			top_kind;
 } RobustPathCost;
 
 /*
@@ -231,5 +234,7 @@ extern int	robust_cost_round_flips(void);
 extern void robust_cost_round_project(int s);
 extern bool robust_cost_scores_active(void);
 extern bool robust_cost_collect(void);
+
+extern List *robust_path_children(Path *path);
 
 #endif							/* ROBUSTCOST_H */

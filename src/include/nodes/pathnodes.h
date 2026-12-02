@@ -567,6 +567,14 @@ struct PlannerInfo
 
 	/* RobDP: the querylets drawn so far (see robustrows.c) */
 	List	   *robust_qcache pg_node_attr(read_write_ignore);
+
+	/*
+	 * RobDP (optimizer/robustselect.h, robust_select_save_top): the scores
+	 * of the complete and the partial path the selection kept first at the
+	 * top of the join search, for score_filename (computed there: the upper
+	 * planning may free those paths); NULL if no selecting join search ran.
+	 */
+	struct RobustTopScores *robust_top pg_node_attr(read_write_ignore);
 };
 
 

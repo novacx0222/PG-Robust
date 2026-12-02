@@ -1917,6 +1917,12 @@ path_children(Path *path)
 	}
 }
 
+/* path_children() for the other files */
+List *
+robust_path_children(Path *path)
+{
+	return path_children(path);
+}
 
 /* Does a computed path vary per scenario? */
 static bool

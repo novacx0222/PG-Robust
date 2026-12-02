@@ -704,6 +704,9 @@ select_rel(RobustSearch *rs, RelOptInfo *rel, bool top, bool gather)
 	robust_select_paths(rs->root, rel, false, limit, retain,
 						envelope_of(rs, rel, false));
 	set_cheapest(rel);
+	if (top && bms_equal(rel->relids, rs->root->all_query_rels))
+		robust_select_save_top(rs->root, rel, envelope_of(rs, rel, false),
+							   envelope_of(rs, rel, true));
 }
 
 /*
