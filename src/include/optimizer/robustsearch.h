@@ -58,6 +58,10 @@ extern void robust_search_child_rel(RobustSearch *rs, RelOptInfo *child);
 extern void robust_dump_pathlist(PlannerInfo *root, RelOptInfo *rel);
 extern const double *robust_search_envelope(PlannerInfo *root,
 											 RelOptInfo *rel, bool partial);
+extern bool robust_search_load(RobustSearch *rs);
+extern void robust_search_save(RobustSearch *rs);
+extern void robust_envelope_query_begin(void);
+extern void robust_envelope_query_end(void);
 extern void robust_search_end(RobustSearch *rs);
 
 #endif							/* ROBUSTSEARCH_H */

@@ -4863,6 +4863,31 @@ struct config_string ConfigureNamesString[] =
 		NULL, NULL, NULL
 	},
 
+	{
+		{"robust_envelope_save_file", PGC_SUSET, DEVELOPER_OPTIONS,
+			gettext_noop("Sets the file RobDP writes the envelope of each join search to."),
+			gettext_noop("Written after the envelope rounds of the outermost planning "
+						 "(robustsearch.c); empty: none."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&robust_envelope_save_file,
+		"",
+		NULL, NULL, NULL
+	},
+
+	{
+		{"robust_envelope_load_file", PGC_SUSET, DEVELOPER_OPTIONS,
+			gettext_noop("Sets the file RobDP reads the envelope of each join search from."),
+			gettext_noop("Read in place of the envelope rounds of the outermost planning, "
+						 "as robust_envelope_save_file wrote it; a missing partial value "
+						 "takes the complete one; empty: run the rounds."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&robust_envelope_load_file,
+		"",
+		NULL, NULL, NULL
+	},
+
 	/* End-of-list marker */
 	{
 		{NULL, 0, 0, NULL, NULL}, NULL, NULL, NULL, NULL, NULL

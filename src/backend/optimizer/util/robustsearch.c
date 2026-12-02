@@ -16,6 +16,7 @@
 
 #include <math.h>
 
+#include "common/string.h"
 #include "nodes/bitmapset.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
@@ -23,7 +24,12 @@
 #include "optimizer/robustcost.h"
 #include "optimizer/robustsearch.h"
 #include "optimizer/robustselect.h"
+#include "storage/fd.h"
+#include "utils/fmgrprotos.h"
 #include "utils/hsearch.h"
+#include "utils/json.h"
+#include "utils/jsonb.h"
+#include "utils/memutils.h"
 
 /* The estimates a RestrictInfo caches, which a round may change */
 typedef struct SavedRinfo
@@ -514,6 +520,414 @@ dump_envelope(RobustSearch *rs)
 	robust_dump_int(&d, "projected", counts[ROBUST_COST_PROJECTED]);
 	robust_dump_int(&d, "flips", robust_cost_round_flips());
 	robust_dump_end(&d);
+}
+
+/* ---------------------------------------------------- envelope files */
+
+/*
+ * robust_envelope_save_file / robust_envelope_load_file (one at most): the
+ * envelope of each join search of the outermost planning that runs the
+ * envelope rounds, written after its rounds, or read in their place.  The
+ * envelope does not depend on the selection's settings (the rounds do not
+ * select), so one saved with any of them serves all.  Plannings nested in
+ * the outermost one (functions evaluated while planning) run their rounds.
+ *
+ * The file is JSON lines: for the k-th such search (from 0), a header
+ *	{"search":k,"N":..,"seed":..,"bins":..,"bandwidth":..,
+ *	 "profile_path":"..","initial":[{"rels":"..","rows":..} ..],"entries":n}
+ * then n lines, one per relation U
+ *	{"relids":[..],"rels":"..","level":..,"child":..,
+ *	 "cost":[C*(U, s) ..],"partial":[C*_p(U, s) ..]}
+ * with null for a missing value (NaN), "inf" / "-inf" for infinities.
+ * "partial" (or any of its values) may be missing or null: the main pass
+ * takes C*(U, s) there (envelope_lookup).  A relation the file lacks has no
+ * envelope, as one the rounds never built.  Loading checks the header
+ * against the settings and the search's level-1 relations ("initial": their
+ * names and estimated rows, which tell queries of a template apart), and
+ * each relation's name against the query.
+ */
+static int	env_file_depth = 0;	/* plannings in progress */
+static int	env_file_search = 0;	/* searches of the outermost one so far */
+
+/* standard_planner: a planning starts (also nested) */
+void
+robust_envelope_query_begin(void)
+{
+	if (env_file_depth++ == 0)
+		env_file_search = 0;
+}
+
+/* standard_planner: a planning ends, normally or by an error */
+void
+robust_envelope_query_end(void)
+{
+	env_file_depth--;
+}
+
+/* Is 'file' set, in the outermost planning?  (Not both files.) */
+static bool
+env_file_active(const char *file)
+{
+	if (robust_envelope_save_file != NULL && robust_envelope_save_file[0] != '\0' &&
+		robust_envelope_load_file != NULL && robust_envelope_load_file[0] != '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("robust_envelope_save_file and robust_envelope_load_file cannot both be set")));
+	return env_file_depth == 1 && file != NULL && file[0] != '\0';
+}
+
+static void
+append_env_value(StringInfo buf, double v)
+{
+	if (isnan(v))
+		appendStringInfoString(buf, "null");
+	else if (isinf(v))
+		appendStringInfoString(buf, v > 0 ? "\"inf\"" : "\"-inf\"");
+	else
+		appendStringInfo(buf, "%.17g", v);
+}
+
+static void
+append_env_vector(StringInfo buf, const double *v)
+{
+	appendStringInfoChar(buf, '[');
+	for (int s = 0; s < error_sample_count; s++)
+	{
+		if (s > 0)
+			appendStringInfoChar(buf, ',');
+		append_env_value(buf, v[s]);
+	}
+	appendStringInfoChar(buf, ']');
+}
+
+/*
+ * robust_search_save
+ *		The envelope rounds of the search are done: with
+ *		robust_envelope_save_file, write its envelope (the file is
+ *		truncated at the first search of a planning).
+ */
+void
+robust_search_save(RobustSearch *rs)
+{
+	StringInfoData buf;
+	FILE	   *fp;
+	ListCell   *lc;
+	int			k;
+
+	if (!env_file_active(robust_envelope_save_file))
+		return;
+	k = env_file_search++;
+	initStringInfo(&buf);
+	appendStringInfo(&buf, "{\"search\":%d,\"N\":%d,\"seed\":%d,\"bins\":%d,\"bandwidth\":",
+					 k, error_sample_count, error_sample_seed, error_bin_count);
+	append_env_value(&buf, error_sample_kde_bandwidth);
+	appendStringInfoString(&buf, ",\"profile_path\":");
+	escape_json(&buf, error_profile_path ? error_profile_path : "");
+	appendStringInfoString(&buf, ",\"initial\":[");
+	foreach(lc, rs->initial_rels)
+	{
+		RelOptInfo *rel = (RelOptInfo *) lfirst(lc);
+		char	   *name = robust_relids_name(rs->root, rel->relids);
+
+		if (foreach_current_index(lc) > 0)
+			appendStringInfoChar(&buf, ',');
+		appendStringInfoString(&buf, "{\"rels\":");
+		escape_json(&buf, name ? name : "");
+		appendStringInfoString(&buf, ",\"rows\":");
+		append_env_value(&buf, rel->rows);
+		appendStringInfoChar(&buf, '}');
+		if (name)
+			pfree(name);
+	}
+	appendStringInfo(&buf, "],\"entries\":%d}\n", list_length(rs->env_order));
+	foreach(lc, rs->env_order)
+	{
+		EnvEntry   *e = (EnvEntry *) lfirst(lc);
+		char	   *name = robust_relids_name(rs->root, e->relids);
+		int			relid = -1;
+		bool		first = true;
+
+		appendStringInfoString(&buf, "{\"relids\":[");
+		while ((relid = bms_next_member(e->relids, relid)) >= 0)
+		{
+			appendStringInfo(&buf, first ? "%d" : ",%d", relid);
+			first = false;
+		}
+		appendStringInfoString(&buf, "],\"rels\":");
+		escape_json(&buf, name ? name : "");
+		appendStringInfo(&buf, ",\"level\":%d,\"child\":%s,\"cost\":",
+						 e->level, e->child ? "true" : "false");
+		append_env_vector(&buf, e->cost);
+		appendStringInfoString(&buf, ",\"partial\":");
+		append_env_vector(&buf, e->partial);
+		appendStringInfoString(&buf, "}\n");
+		if (name)
+			pfree(name);
+	}
+
+	fp = AllocateFile(robust_envelope_save_file, k == 0 ? "w" : "a");
+	if (fp == NULL)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not open envelope file \"%s\": %m",
+						robust_envelope_save_file)));
+	if (fwrite(buf.data, 1, buf.len, fp) != (size_t) buf.len)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not write envelope file \"%s\": %m",
+						robust_envelope_save_file)));
+	if (FreeFile(fp) != 0)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not close envelope file \"%s\": %m",
+						robust_envelope_save_file)));
+	pfree(buf.data);
+}
+
+/* An envelope file's line is wrong */
+static void
+env_file_error(int lineno, const char *msg)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_DATA_EXCEPTION),
+			 errmsg("envelope file \"%s\", line %d: %s",
+					robust_envelope_load_file, lineno, msg)));
+}
+
+static JsonbValue *
+env_key(Jsonb *jb, const char *key)
+{
+	return getKeyJsonValueFromContainer(&jb->root, key, strlen(key), NULL);
+}
+
+static double
+env_double(JsonbValue *v, int lineno)
+{
+	if (v == NULL || v->type == jbvNull)
+		return NAN;
+	if (v->type == jbvNumeric)
+		return DatumGetFloat8(DirectFunctionCall1(numeric_float8,
+												  NumericGetDatum(v->val.numeric)));
+	if (v->type == jbvString)
+		return DatumGetFloat8(DirectFunctionCall1(float8in,
+												  CStringGetDatum(pnstrdup(v->val.string.val,
+																		   v->val.string.len))));
+	env_file_error(lineno, "a value is not a number, a string or null");
+	return NAN;					/* keep compiler quiet */
+}
+
+static int
+env_int(Jsonb *jb, const char *key, int lineno)
+{
+	JsonbValue *v = env_key(jb, key);
+
+	if (v == NULL || v->type != jbvNumeric)
+		env_file_error(lineno, psprintf("\"%s\" is not a number", key));
+	return DatumGetInt32(DirectFunctionCall1(numeric_int4,
+											 NumericGetDatum(v->val.numeric)));
+}
+
+static char *
+env_str(Jsonb *jb, const char *key, int lineno)
+{
+	JsonbValue *v = env_key(jb, key);
+
+	if (v == NULL || v->type != jbvString)
+		env_file_error(lineno, psprintf("\"%s\" is not a string", key));
+	return pnstrdup(v->val.string.val, v->val.string.len);
+}
+
+/* An array of error_sample_count values into out[]; all NaN if missing */
+static void
+env_vector(Jsonb *jb, const char *key, double *out, bool required, int lineno)
+{
+	JsonbValue *v = env_key(jb, key);
+	JsonbContainer *c;
+
+	if (v == NULL || v->type == jbvNull)
+	{
+		if (required)
+			env_file_error(lineno, psprintf("\"%s\" is missing", key));
+		for (int s = 0; s < error_sample_count; s++)
+			out[s] = NAN;
+		return;
+	}
+	if (v->type != jbvBinary || !JsonContainerIsArray(v->val.binary.data) ||
+		JsonContainerSize(v->val.binary.data) != error_sample_count)
+		env_file_error(lineno, psprintf("\"%s\" is not an array of %d values",
+										key, error_sample_count));
+	c = v->val.binary.data;
+	for (int s = 0; s < error_sample_count; s++)
+		out[s] = env_double(getIthJsonbValueFromContainer(c, s), lineno);
+}
+
+/*
+ * The header of the search's block: does it match the settings, and the
+ * search's level-1 relations (names and estimated rows: another query of
+ * the same template has the same names, but other rows)?
+ */
+static void
+env_check_header(RobustSearch *rs, Jsonb *jb, int lineno)
+{
+	JsonbValue *bw = env_key(jb, "bandwidth");
+	char	   *profile = env_str(jb, "profile_path", lineno);
+	JsonbValue *init = env_key(jb, "initial");
+	ListCell   *lc;
+
+	if (env_int(jb, "N", lineno) != error_sample_count ||
+		env_int(jb, "seed", lineno) != error_sample_seed ||
+		env_int(jb, "bins", lineno) != error_bin_count ||
+		env_double(bw, lineno) != error_sample_kde_bandwidth ||
+		strcmp(profile, error_profile_path ? error_profile_path : "") != 0)
+		env_file_error(lineno, "saved with other error scenarios (error_sample_count, error_sample_seed, error_bin_count, error_sample_kde_bandwidth or error_profile_path differ)");
+	if (init == NULL || init->type != jbvBinary ||
+		!JsonContainerIsArray(init->val.binary.data) ||
+		JsonContainerSize(init->val.binary.data) != list_length(rs->initial_rels))
+		env_file_error(lineno, "saved for a search of other level-1 relations");
+	foreach(lc, rs->initial_rels)
+	{
+		RelOptInfo *rel = (RelOptInfo *) lfirst(lc);
+		JsonbValue *m = getIthJsonbValueFromContainer(init->val.binary.data,
+													 foreach_current_index(lc));
+		JsonbValue *mrels;
+		JsonbValue *mrows;
+		char	   *name = robust_relids_name(rs->root, rel->relids);
+
+		if (m == NULL || m->type != jbvBinary)
+			env_file_error(lineno, "\"initial\" holds a non-object");
+		mrels = getKeyJsonValueFromContainer(m->val.binary.data, "rels", 4, NULL);
+		mrows = getKeyJsonValueFromContainer(m->val.binary.data, "rows", 4, NULL);
+		if (mrels == NULL || mrels->type != jbvString || name == NULL ||
+			strlen(name) != (size_t) mrels->val.string.len ||
+			strncmp(name, mrels->val.string.val, mrels->val.string.len) != 0 ||
+			env_double(mrows, lineno) != rel->rows)
+			env_file_error(lineno, psprintf("saved for another query: level-1 relation \"%s\" (%.0f rows) differs",
+											name ? name : "", rel->rows));
+	}
+}
+
+/*
+ * robust_search_load
+ *		With robust_envelope_load_file, read the search's envelope from it
+ *		in place of the envelope rounds; false if the rounds are to run.
+ */
+bool
+robust_search_load(RobustSearch *rs)
+{
+	MemoryContext parse_cxt;
+	MemoryContext old;
+	StringInfoData line;
+	FILE	   *fp;
+	int			k;
+	int			lineno = 0;
+	int			remaining = 0;
+	bool		mine = false;
+	bool		found = false;
+
+	if (!env_file_active(robust_envelope_load_file))
+		return false;
+	k = env_file_search++;
+	fp = AllocateFile(robust_envelope_load_file, "r");
+	if (fp == NULL)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not open envelope file \"%s\": %m",
+						robust_envelope_load_file)));
+	parse_cxt = AllocSetContextCreate(rs->cxt, "RobDP envelope file",
+									  ALLOCSET_DEFAULT_SIZES);
+	old = MemoryContextSwitchTo(parse_cxt);
+	initStringInfo(&line);
+	while (pg_get_line_buf(fp, &line))
+	{
+		Jsonb	   *jb;
+		Relids		relids = NULL;
+		JsonbValue *v;
+		char	   *name;
+		EnvEntry   *e;
+		bool		dup;
+
+		lineno++;
+		if (strspn(line.data, " \t\r\n") == line.len)
+			continue;
+		if (remaining == 0)
+		{
+			/* a header */
+			if (found)
+				break;
+			jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
+													CStringGetDatum(line.data)));
+			if (env_key(jb, "search") == NULL)
+				env_file_error(lineno, "a block header (\"search\") was expected");
+			remaining = env_int(jb, "entries", lineno);
+			mine = env_int(jb, "search", lineno) == k;
+			if (mine)
+			{
+				env_check_header(rs, jb, lineno);
+				found = true;
+			}
+			MemoryContextReset(parse_cxt);
+			initStringInfo(&line);
+			continue;
+		}
+		remaining--;
+		if (!mine)
+			continue;
+
+		jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
+												CStringGetDatum(line.data)));
+		v = env_key(jb, "relids");
+		if (v == NULL || v->type != jbvBinary || !JsonContainerIsArray(v->val.binary.data))
+			env_file_error(lineno, "\"relids\" is not an array");
+		for (int i = 0; i < (int) JsonContainerSize(v->val.binary.data); i++)
+		{
+			JsonbValue *m = getIthJsonbValueFromContainer(v->val.binary.data, i);
+			int			relid;
+
+			if (m == NULL || m->type != jbvNumeric)
+				env_file_error(lineno, "\"relids\" holds a non-number");
+			relid = DatumGetInt32(DirectFunctionCall1(numeric_int4,
+													  NumericGetDatum(m->val.numeric)));
+			if (relid <= 0 || relid >= rs->root->simple_rel_array_size)
+				env_file_error(lineno, psprintf("relid %d is not in the query", relid));
+			relids = bms_add_member(relids, relid);
+		}
+		name = robust_relids_name(rs->root, relids);
+		if (name == NULL || strcmp(name, env_str(jb, "rels", lineno)) != 0)
+			env_file_error(lineno, psprintf("relation \"%s\" is \"%s\" in this query",
+											env_str(jb, "rels", lineno),
+											name ? name : ""));
+
+		MemoryContextSwitchTo(rs->cxt);
+		relids = bms_copy(relids);
+		e = (EnvEntry *) hash_search(rs->envelope, &relids, HASH_ENTER, &dup);
+		if (dup)
+			env_file_error(lineno, psprintf("relation \"%s\" appears twice", name));
+		e->relids = relids;
+		e->level = env_int(jb, "level", lineno);
+		v = env_key(jb, "child");
+		e->child = v != NULL && v->type == jbvBool && v->val.boolean;
+		e->cost = palloc(sizeof(double) * error_sample_count);
+		e->partial = palloc(sizeof(double) * error_sample_count);
+		e->sel_partial = NULL;
+		env_vector(jb, "cost", e->cost, true, lineno);
+		env_vector(jb, "partial", e->partial, false, lineno);
+		rs->env_order = lappend(rs->env_order, e);
+		MemoryContextSwitchTo(parse_cxt);
+
+		MemoryContextReset(parse_cxt);
+		initStringInfo(&line);
+	}
+	if (!found)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_EXCEPTION),
+				 errmsg("envelope file \"%s\" has no join search %d",
+						robust_envelope_load_file, k)));
+	if (remaining > 0)
+		env_file_error(lineno, "the file ends inside a block");
+	MemoryContextSwitchTo(old);
+	FreeFile(fp);
+	MemoryContextDelete(parse_cxt);
+	return true;
 }
 
 /* ------------------------------------------------------- entry points */

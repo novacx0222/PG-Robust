@@ -56,6 +56,7 @@
 #include "optimizer/prep.h"
 #include "optimizer/robust.h"
 #include "optimizer/robustcost.h"
+#include "optimizer/robustsearch.h"
 #include "optimizer/robustselect.h"
 #include "optimizer/subselect.h"
 #include "optimizer/tlist.h"
@@ -303,6 +304,7 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	void	   *robust_saved = robust_cost_begin_query();
 	PlannedStmt *result;
 
+	robust_envelope_query_begin();
 	PG_TRY();
 	{
 		result = standard_planner_internal(parse, query_string, cursorOptions,
@@ -310,6 +312,7 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	}
 	PG_FINALLY();
 	{
+		robust_envelope_query_end();
 		robust_cost_end_query(robust_saved);
 	}
 	PG_END_TRY();

@@ -3555,6 +3555,9 @@ standard_join_search(PlannerInfo *root, int levels_needed, List *initial_rels)
  * standard_join_search, with each relation's paths selected once it is
  * complete (robust_select), or add_path() comparing paths per scenario.
  *
+ * With robust_envelope_load_file the envelope is read in place of the
+ * rounds; robust_envelope_save_file writes it after them.
+ *
  * With join_collapse_limit, make_rel_from_joinlist runs one search per
  * subproblem; each starts and ends in the base pass and takes the results
  * of earlier ones as level-1 relations.
@@ -3567,7 +3570,7 @@ robust_join_search(PlannerInfo *root, int levels_needed, List *initial_rels)
 	RelOptInfo *rel;
 	int			lev;
 
-	if (robust_search_rounds(rs))
+	if (robust_search_rounds(rs) && !robust_search_load(rs))
 	{
 		int			savelength = list_length(root->join_rel_list);
 		struct HTAB *savehash = root->join_rel_hash;
@@ -3615,6 +3618,7 @@ robust_join_search(PlannerInfo *root, int levels_needed, List *initial_rels)
 			MemoryContextDelete(round_cxt);
 		}
 		root->robust_round = -1;
+		robust_search_save(rs);
 	}
 
 	root->robust_pass = ROBUST_PASS_MAIN;
