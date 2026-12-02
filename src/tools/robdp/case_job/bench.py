@@ -251,9 +251,11 @@ def report(args):
         print(f'per-query table: {args.csv}')
 
 
-def add_common_args(ap):
-    """The run settings bench.py shares with plan_hints.py: queries, modes, server, robust settings"""
-    ap.add_argument('--out', required=True, help='results directory')
+def add_common_args(ap, out=True):
+    """The run settings bench.py shares with plan_hints.py: queries, modes, server, robust settings
+    (out=False: no --out, the caller derives it)"""
+    if out:
+        ap.add_argument('--out', required=True, help='results directory')
     ap.add_argument('--templates', default=ALL_TEMPLATES)
     ap.add_argument('--skip', default='', help='templates to leave out, e.g. 7,19,24,29')
     ap.add_argument('--per', type=int, default=200, help='test queries per template (after the leakage filter)')
@@ -286,6 +288,7 @@ def add_common_args(ap):
     ap.add_argument('--m1_gucs', default='', help='a=b,... for the robust configurations of m1 only')
     ap.add_argument('--m3_gucs', default='', help='a=b,... for m3 only, e.g. robust_ec_forest=on')
     ap.add_argument('--m4_gucs', default='', help='a=b,... for m4 only')
+    ap.add_argument('--m5_gucs', default='', help='a=b,... for m5 only')
 
 
 def main():

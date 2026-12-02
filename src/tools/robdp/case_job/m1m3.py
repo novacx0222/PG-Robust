@@ -53,7 +53,7 @@ ROOT = os.environ.get('ROBDP_HOME', os.path.expanduser('~/RobDP'))
 
 def default_bin(mode):
     """<ROOT>/install/<mode>/bin, else the local build names of m1 / m3"""
-    legacy = {'m1': 'p0-release', 'm3': 'v2-release', 'm4': 'v2-release'}
+    legacy = {'m1': 'p0-release', 'm3': 'v2-release', 'm4': 'v2-release', 'm5': 'v2-release'}
     for name in (mode, legacy.get(mode)):
         if name and os.path.isdir(f'{ROOT}/install/{name}/bin'):
             return f'{ROOT}/install/{name}/bin'
@@ -62,8 +62,9 @@ def default_bin(mode):
 
 INSTALL = {}   # mode -> bin directory, from --m0_bin / --m1_bin / --m3_bin / --m4_bin
 # m0: stock PostgreSQL; m1: v20 (p0); m3: m2 at tag robdp-m3; m4: robdp-m4, m3 with
-# robust_ppi_anchor = point as its default.  m3 and m4 take the same settings.
-MODES = ('m0', 'm1', 'm3', 'm4')
+# robust_ppi_anchor = point as its default; m5: robdp-m5, m4 with the top-join scores, C* for a missing C*_p
+# and the envelope files (robust_envelope_save_file / _load_file).  m3, m4 and m5 take the same settings.
+MODES = ('m0', 'm1', 'm3', 'm4', 'm5')
 TEMPLATES = ','.join(str(t) for t in range(1, 34) if t != 29)   # 29: its released sample-50.csv is another script's
 LOCAL16 = '1,2,3,4,5,11,12,13,14,21,22,23,27,28,32,33'   # the templates of the laptop's 14-table imdb
 # name: (main objective, retain strategy, retain_path_limit, add_path_limit), as case_job/ep8.py

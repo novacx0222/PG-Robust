@@ -1,7 +1,7 @@
 """Collect the plans of one planner (m0 / m1 / m4) under the paper's postgresql.conf
 (PostgreSQL-16-inject), as JSON plus the pg_hint_plan hints that pin them.
 
-    python3 gen_plans.py --pg m0|m1|m4 --conf PAPER.conf --out DIR
+    python3 gen_plans.py --pg m0|m1|m4|m5 --conf PAPER.conf --out DIR
         [--profiles DIR] [--workload cardinality] [--templates 1,2,...] [--skip 29]
         [--per 200] [--leak_filter] [--configs cost0,pen8] [--parallel 4]
         [--set shared_buffers=2GB,...] [--analyze] [--bin DIR] [--dry_run]
@@ -90,31 +90,33 @@ def run_conf(args, mode):
     return path, kv
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    bench.add_common_args(ap)
-    ap.add_argument('--pg', required=True, help='planner(s): m0, m1, m4 (comma-separated: one after the other)')
+def add_args(ap, out=True):
+    """gen_plans.py's settings (shared by env_collect.py / plan_collect.py, out=False: they derive the
+    directories from --exp)"""
+    bench.add_common_args(ap, out=out)
+    ap.add_argument('--pg', required=True, help='planner(s): ' + ', '.join(m1m3.MODES) +
+                    ' (comma-separated: one after the other)')
     ap.add_argument('--conf', required=True, help=f'the paper\'s postgresql.conf ({PAPER_URL})')
     ap.add_argument('--parallel', type=int, default=4, help='max_parallel_workers(_per_gather), '
                     'max_parallel_maintenance_workers')
     ap.add_argument('--set', default='shared_buffers=2GB', help='more overrides of the conf, k=v,...')
     ap.add_argument('--bin', help='binaries of --pg (default <ROBDP_HOME>/install/<pg>/bin)')
     ap.add_argument('--leak_filter', action='store_true', help='drop test queries whose SQL occurs in training')
-    ap.add_argument('--plan_repeat', type=int, default=3, help='EXPLAIN runs per tag; planning time = their median')
-    ap.add_argument('--analyze', action='store_true', help='the first run is EXPLAIN ANALYZE (records exec_ms)')
-    ap.add_argument('--keep_errors', action='store_true', help='a rerun skips queries with tag errors too '
-                    '(default: plans them again)')
-    ap.add_argument('--dry_run', action='store_true', help='write the conf, start the server, print settings; no plans')
-    plan_hints.add_score_args(ap)
     # log_min_messages = fatal for the planning sessions: v20's ProbNoPenalty (robust_cover) logs every greedy
     # step at LOG, with the statement, gigabytes on the JOB; plans do not depend on it
     ap.set_defaults(skip='29', warmup=0, base_gucs='log_min_messages=fatal', modes=None)
-    args = ap.parse_args()
+
+
+def finish_args(args, out_root):
+    """normalize the parsed settings; the modes of --pg (checked), configurations checked"""
     args.from_plans = None
     args.keep_leaked = not args.leak_filter
     args.par = str(args.parallel)
-    args.out_root = os.path.abspath(os.path.expanduser(args.out))
+    args.out_root = os.path.abspath(os.path.expanduser(out_root))
     args.conf = os.path.abspath(os.path.expanduser(args.conf))
+    args.profiles = os.path.abspath(os.path.expanduser(args.profiles))
+    if not os.path.exists(args.conf):
+        sys.exit(f'--conf {args.conf}: no such file')
     m1m3.INSTALL.update({m: getattr(args, f'{m}_bin') for m in m1m3.MODES})
     modes = args.pg.split(',')
     for m in modes:
@@ -124,34 +126,58 @@ def main():
         if len(modes) > 1:
             sys.exit('--bin with one --pg only')
         m1m3.INSTALL[modes[0]] = args.bin
+    for m in modes:
+        if not os.path.exists(f'{m1m3.INSTALL[m]}/postgres'):
+            sys.exit(f'no {m} binaries in {m1m3.INSTALL[m]} (--{m}_bin or --bin)')
     for c in args.configs.split(','):
         if c not in CONFIGS:
             sys.exit(f'unknown configuration {c}; known: {", ".join(CONFIGS)}')
+    return modes
+
+
+def start(args, mode):
+    """the server on --pgdata (re)started with mode's binaries and DIR/conf/<mode>.conf; returns (a copy of
+    args for this mode, with server_opts and notes_extra; the Server; the settings in effect)"""
+    conf, kv = run_conf(args, mode)
+    a = copy.copy(args)
+    a.modes = mode
+    a.server_opts = f'-c config_file={conf}'
+    srv = Server(a)
+    srv.use(mode)
+    r = srv.psql('SELECT name, setting, coalesce(unit, \'\') FROM pg_settings WHERE name IN (%s) ORDER BY name;'
+                 % ', '.join(f"'{x}'" for x in SHOW))
+    if r.returncode != 0:
+        sys.exit(r.stderr)
+    show = [line.split('|') for line in r.stdout.splitlines() if line]
+    print(f'== {mode}: {m1m3.INSTALL[mode]}, config {conf}')
+    for k, v, u in show:
+        print(f'   {k} = {v}{" " + u if u else ""}')
+    a.notes_extra = (
+        "- server configuration: the paper's postgresql.conf "
+        f"([PostgreSQL-16-inject]({PAPER_URL})), copy `{os.path.join(args.out_root, 'conf', 'postgresql.paper.conf')}` "
+        f"(md5 {md5(args.conf)}), included by `{conf}` with the overrides "
+        + ', '.join(f"{k} = '{v}'" for k, v in kv.items())
+        + f"; server started as `postgres -D {args.pgdata} -p {args.port} -c config_file={conf}`\n"
+        "- in effect (pg_settings): " + '; '.join(f'{k} = {v}{" " + u if u else ""}' for k, v, u in show) + '\n')
+    return a, srv, show
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_args(ap)
+    ap.add_argument('--plan_repeat', type=int, default=3, help='EXPLAIN runs per tag; planning time = their median')
+    ap.add_argument('--analyze', action='store_true', help='the first run is EXPLAIN ANALYZE (records exec_ms)')
+    ap.add_argument('--keep_errors', action='store_true', help='a rerun skips queries with tag errors too '
+                    '(default: plans them again)')
+    ap.add_argument('--dry_run', action='store_true', help='write the conf, start the server, print settings; no plans')
+    plan_hints.add_score_args(ap)
+    args = ap.parse_args()
+    modes = finish_args(args, args.out)
     skip = set(args.skip.split(',')) - {''}
     plan_hints.check_profiles(args, modes, [f'{q}-0' for q in args.templates.split(',') if q and q not in skip])
     for mode in modes:
-        conf, kv = run_conf(args, mode)
-        a = copy.copy(args)
-        a.modes = mode
+        a, srv, _ = start(args, mode)
         a.out = os.path.join(args.out_root, '{mode}')
-        a.server_opts = f'-c config_file={conf}'
-        srv = Server(a)
-        srv.use(mode)
-        r = srv.psql('SELECT name, setting, coalesce(unit, \'\') FROM pg_settings WHERE name IN (%s) ORDER BY name;'
-                     % ', '.join(f"'{x}'" for x in SHOW))
-        if r.returncode != 0:
-            sys.exit(r.stderr)
-        show = [line.split('|') for line in r.stdout.splitlines() if line]
-        print(f'== {mode}: {m1m3.INSTALL[mode]}, config {conf}')
-        for k, v, u in show:
-            print(f'   {k} = {v}{" " + u if u else ""}')
-        a.notes_extra = (
-            "- server configuration: the paper's postgresql.conf "
-            f"([PostgreSQL-16-inject]({PAPER_URL})), copy `{os.path.join(args.out_root, 'conf', 'postgresql.paper.conf')}` "
-            f"(md5 {md5(args.conf)}), included by `{conf}` with the overrides "
-            + ', '.join(f"{k} = '{v}'" for k, v in kv.items())
-            + f"; server started as `postgres -D {args.pgdata} -p {args.port} -c config_file={conf}`\n"
-            "- in effect (pg_settings): " + '; '.join(f'{k} = {v}{" " + u if u else ""}' for k, v, u in show) + '\n')
         if args.dry_run:
             continue
         plan_hints.collect(a)

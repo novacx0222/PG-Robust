@@ -310,12 +310,8 @@ def report(args):
     run_hinted.report(args, rows)
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--out', required=True)
-    ap.add_argument('--plans', help='gen_plans.py output: DIR/<mode>/hints.jsonl (or a pattern with {mode})')
-    ap.add_argument('--modes', default='m0,m1,m4')
-    ap.add_argument('--tags', default='pg,cost0,pen8')
+def add_run_args(ap):
+    """the run settings plan_run.py shares (everything but --out, --plans, --modes, --tags)"""
     ap.add_argument('--templates', default=bench.ALL_TEMPLATES)
     ap.add_argument('--skip', default='29')
     ap.add_argument('--per', type=int, default=50, help='the first N test queries of each template')
@@ -344,6 +340,15 @@ def main():
     ap.add_argument('--db', default='imdb')
     ap.add_argument('--report', action='store_true')
     ap.add_argument('--csv')
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--plans', help='gen_plans.py output: DIR/<mode>/hints.jsonl (or a pattern with {mode})')
+    ap.add_argument('--modes', default='m0,m1,m4')
+    ap.add_argument('--tags', default='pg,cost0,pen8')
+    add_run_args(ap)
     args = ap.parse_args()
     args.out = os.path.abspath(os.path.expanduser(args.out))
     m1m3.INSTALL['m0'] = args.exec_bin

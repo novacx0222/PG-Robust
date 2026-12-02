@@ -234,7 +234,8 @@ def describe(plan):
 
 
 DESC = {'m0': 'stock PostgreSQL 16.2', 'm1': 'v20, the robust planner of the paper (PG-Robust robdp/m1)',
-        'm3': 'the m2 rewrite at tag robdp-m3', 'm4': 'the m2 rewrite at tag robdp-m4: m3 with robust_ppi_anchor = point'}
+        'm3': 'the m2 rewrite at tag robdp-m3', 'm4': 'the m2 rewrite at tag robdp-m4: m3 with robust_ppi_anchor = point',
+        'm5': 'the m2 rewrite at tag robdp-m5: m4 with the top-join scores, C* for a missing C*_p, envelope files'}
 
 
 def outdir(args, mode):
@@ -388,6 +389,30 @@ def save_plan(d, t, name, tag, p):
         json.dump([p], f)
 
 
+# robustselect.c robust_objective_needs_envelope: the main objectives without a penalty / excess loss, and the
+# retain strategies (those, or diversifiers 7 and 16) that do not compare to the envelope
+NO_ENVELOPE = {2, 3, 4, 5, 8, 17, 18}
+NO_ENVELOPE_RETAIN = NO_ENVELOPE | {7, 16}
+ENVELOPE_MODES = ('m5',)   # binaries with robust_envelope_load_file
+
+
+def tag_needs_envelope(mode, tag):
+    """does (mode, tag) run the envelope rounds (and so can load them from a file)?"""
+    if mode not in ENVELOPE_MODES or tag not in CONFIGS:
+        return False
+    o, strat, ret, _ = CONFIGS[tag]
+    return o not in NO_ENVELOPE or (ret > 0 and strat not in NO_ENVELOPE_RETAIN)
+
+
+def envelope_file(args, mode, t, name, tag):
+    """with args.envelope_dir (env_collect.py's <exp>/envelopes/<mode>): the query's envelope file, for the
+    tags that need one; None otherwise"""
+    d = getattr(args, 'envelope_dir', None)
+    if not d or not tag_needs_envelope(mode, tag):
+        return None
+    return f'{d}/{t}/{name}.jsonl'
+
+
 def check_profiles(args, modes, temps):
     """robust modes plan on the error profiles: stop unless every template has its directory, non-empty"""
     if all(m == 'm0' for m in modes):
@@ -448,6 +473,11 @@ def collect(args):
                 for tag in need[f'{mode}|{name}']:
                     try:
                         st = bench.tag_sets(mode, tag, prof, args)
+                        ef = envelope_file(args, mode, t, name, tag)
+                        if ef:   # the envelope rounds read from env_collect.py's file
+                            if not os.path.exists(ef):
+                                raise RuntimeError(f'no envelope file {ef}: run env_collect.py first')
+                            st += f"SET robust_envelope_load_file = '{ef}';\n"
                         sf = None
                         if scores and tag != 'pg':
                             sf = score_file(d_out, t, name, tag)
@@ -479,6 +509,8 @@ def collect(args):
                             runs.append(p['Planning Time'])
                             shapes.add(shape(p['Plan']))
                         d.update(plan_ms=statistics.median(runs), plan_runs=runs, stable=len(shapes) == 1)
+                        if ef:
+                            d['envelope_file'] = ef
                         if sf:
                             d['score'], d['score_stable'] = read_scores(sf)
                         row[tag] = d
