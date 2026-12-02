@@ -71,6 +71,14 @@ LOCAL16 = '1,2,3,4,5,11,12,13,14,21,22,23,27,28,32,33'   # the templates of the 
 CONFIGS = {'cost0': (3, 0, 0, 1), 'cost8': (3, 0, 0, 8), 'pen0': (1, 0, 0, 1),
            'pen8': (1, 1, 8, 1), 'mix8': (1, 14, 8, 1),
            'prob0': (6, 0, 0, 1)}   # objective 6: ProbNoPenalty (m2: count of scenarios with a penalty)
+# The objective grid: <K><o>, K = add_path_limit (1, 4, 8; no prefix: 1), no retain; o = ec: E[total cost] (3),
+# ep: E[penalty] (1), wc: worst total cost (2), wp: worst penalty (0), rc: the penalty count, N (1 -
+# ProbNoPenalty) (6).  The score is the main objective's.
+GRID_OBJECTIVES = {'ec': 3, 'ep': 1, 'wc': 2, 'wp': 0, 'rc': 6}
+for _k in (1, 4, 8):
+    for _n, _o in GRID_OBJECTIVES.items():
+        CONFIGS[f"{'' if _k == 1 else _k}{_n}"] = (_o, 0, 0, _k)
+GRID = ','.join(f"{'' if k == 1 else k}{n}" for k in (1, 4, 8) for n in GRID_OBJECTIVES)
 
 
 def norm(sql):

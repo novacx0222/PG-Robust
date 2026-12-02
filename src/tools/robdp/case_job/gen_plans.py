@@ -102,6 +102,7 @@ def add_args(ap, out=True):
     ap.add_argument('--set', default='shared_buffers=2GB', help='more overrides of the conf, k=v,...')
     ap.add_argument('--bin', help='binaries of --pg (default <ROBDP_HOME>/install/<pg>/bin)')
     ap.add_argument('--leak_filter', action='store_true', help='drop test queries whose SQL occurs in training')
+    # --configs (bench.add_common_args) also takes 'grid': ec,ep,wc,wp,rc and 4*/8* (m1m3.GRID)
     # log_min_messages = fatal for the planning sessions: v20's ProbNoPenalty (robust_cover) logs every greedy
     # step at LOG, with the statement, gigabytes on the JOB; plans do not depend on it
     ap.set_defaults(skip='29', warmup=0, base_gucs='log_min_messages=fatal', modes=None)
@@ -129,6 +130,8 @@ def finish_args(args, out_root):
     for m in modes:
         if not os.path.exists(f'{m1m3.INSTALL[m]}/postgres'):
             sys.exit(f'no {m} binaries in {m1m3.INSTALL[m]} (--{m}_bin or --bin)')
+    # 'grid': the 15 configurations of m1m3.GRID (ec ... 8rc)
+    args.configs = ','.join(m1m3.GRID if c == 'grid' else c for c in args.configs.split(',') if c)
     for c in args.configs.split(','):
         if c not in CONFIGS:
             sys.exit(f'unknown configuration {c}; known: {", ".join(CONFIGS)}')
