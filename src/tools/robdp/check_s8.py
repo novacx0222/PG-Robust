@@ -208,7 +208,7 @@ def check_keep(name, k, paths, env, cfg, st):
         if e is None:
             bad.append(('G2', '%s: envelope used, no env event' % where))
             return
-        ev = vec(e['partial'] if k['partial'] else e['cost'], N)
+        ev = objectives.relation_envelope(e, k['partial'], N)
     elif needs_env(cfg['main']) or (retain > 0 and needs_env(cfg['retain'])):
         st.noenv += 1
     ev, filled = objectives.selection_envelope(

@@ -165,7 +165,7 @@ def o4(res, cfg):
                 elif e['ev'] == 'env':
                     env[e['rels']] = e
                 elif e['ev'] == 'keep' and e['pass'] == 'main' and e['envelope']:
-                    ev = vec(env[e['rels']]['partial' if e['partial'] else 'cost'], N)
+                    ev = objectives.relation_envelope(env[e['rels']], e['partial'], N)
                     ev, _ = objectives.selection_envelope([paths[i] for i in e['cands']], e['partial'], ev,
                                                           True, N)
                     for i, sc in zip(e['cands'], e['main']):

@@ -94,6 +94,17 @@ def loss_at(how, cost, startup, env, tau):
     return cost
 
 
+def relation_envelope(e, partial, N=20):
+    """robustsearch.c envelope_lookup() in the main pass: the env event's
+    complete envelope, or its partial one with C* in every scenario that
+    lacks C*_p."""
+    c = vec(e['cost'], N)
+    if not partial:
+        return c
+    p = vec(e['partial'], N)
+    return [c[s] if math.isnan(p[s]) else p[s] for s in range(N)]
+
+
 def selection_envelope(cands, partial, env, need, N=20):
     """robustselect.c selection_envelope(): the relation's envelope (a list,
     or None) with every scenario it lacks (NaN, or no envelope at all under

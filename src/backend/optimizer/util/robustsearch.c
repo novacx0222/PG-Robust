@@ -47,6 +47,9 @@ typedef struct EnvEntry
 								 * not built */
 	double	   *partial;		/* partial paths, likewise; NaN where the
 								 * relation has none */
+	double	   *sel_partial;	/* partial, with C*(U, s) where it lacks
+								 * C*_p(U, s) (envelope_of); NULL until the
+								 * main pass first asks */
 } EnvEntry;
 
 /* What a round view overwrote */
@@ -402,6 +405,7 @@ record(RobustSearch *rs, RelOptInfo *rel, int level, bool child)
 		e->child = child;
 		e->cost = palloc(sizeof(double) * error_sample_count);
 		e->partial = palloc(sizeof(double) * error_sample_count);
+		e->sel_partial = NULL;
 		for (int s = 0; s < error_sample_count; s++)
 		{
 			e->cost[s] = NAN;
@@ -420,16 +424,42 @@ record(RobustSearch *rs, RelOptInfo *rel, int level, bool child)
 	}
 }
 
-/* The envelope of a relation (its complete or partial paths), or NULL */
+/*
+ * The envelope of a relation (its complete or partial paths), or NULL.  In
+ * the main pass, a scenario that lacks C*_p(U, s) takes C*(U, s): no partial
+ * path of U was left in that round because add_partial_path_precheck found
+ * a complete one at least as cheap, so C*(U, s) is the best U reached there
+ * (and a lower bound of the partial paths' cost), the same for every
+ * configuration of the selection.  'raw' leaves those scenarios NaN.
+ */
 static const double *
-envelope_of(RobustSearch *rs, RelOptInfo *rel, bool partial)
+envelope_lookup(RobustSearch *rs, RelOptInfo *rel, bool partial, bool raw)
 {
 	EnvEntry   *e;
 
 	e = (EnvEntry *) hash_search(rs->envelope, &rel->relids, HASH_FIND, NULL);
 	if (e == NULL)
 		return NULL;
-	return partial ? e->partial : e->cost;
+	if (!partial)
+		return e->cost;
+	if (raw || rs->root->robust_pass != ROBUST_PASS_MAIN)
+		return e->partial;
+	if (e->sel_partial == NULL)
+	{
+		MemoryContext old = MemoryContextSwitchTo(rs->cxt);
+
+		e->sel_partial = palloc(sizeof(double) * error_sample_count);
+		for (int s = 0; s < error_sample_count; s++)
+			e->sel_partial[s] = isnan(e->partial[s]) ? e->cost[s] : e->partial[s];
+		MemoryContextSwitchTo(old);
+	}
+	return e->sel_partial;
+}
+
+static const double *
+envelope_of(RobustSearch *rs, RelOptInfo *rel, bool partial)
+{
+	return envelope_lookup(rs, rel, partial, false);
 }
 
 /*
@@ -437,7 +467,8 @@ envelope_of(RobustSearch *rs, RelOptInfo *rel, bool partial)
  *		The envelope of rel (C*(U, s) of its complete or of its partial
  *		paths) the selection will compare to, as robust_search_finish_rel
  *		passes it, or NULL: none recorded, or no search running.  NaN in
- *		the scenarios that lack one.
+ *		the scenarios that lack one (C*_p only where C* lacks it too:
+ *		envelope_lookup).
  */
 const double *
 robust_search_envelope(PlannerInfo *root, RelOptInfo *rel, bool partial)
@@ -706,7 +737,7 @@ select_rel(RobustSearch *rs, RelOptInfo *rel, bool top, bool gather)
 	set_cheapest(rel);
 	if (top && bms_equal(rel->relids, rs->root->all_query_rels))
 		robust_select_save_top(rs->root, rel, envelope_of(rs, rel, false),
-							   envelope_of(rs, rel, true));
+							   envelope_lookup(rs, rel, true, true));
 }
 
 /*

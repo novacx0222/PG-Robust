@@ -1448,10 +1448,9 @@ static double *own_envelope(List *paths, bool complete);
  * The envelope a selection compares to: the relation's, with every scenario
  * it lacks taken from the candidates themselves (the cheapest of them in
  * that scenario, of the unparameterized ones for complete paths if there are
- * any, as own_envelope).  A scenario lacks its value when no path of the
- * relation was left in that envelope round: add_partial_path_precheck drops
- * every partial path that costs more than the cheapest complete one, and the
- * main pass, without the precheck, still has candidates.  The relation lacks
+ * any, as own_envelope).  A scenario lacks its value when the relation was
+ * not built in that envelope round (a partial envelope that lacks C*_p
+ * already has C*: robustsearch.c envelope_lookup).  The relation lacks
  * an envelope when the envelope rounds never built it.  Without an objective
  * that compares to the envelope there is none to fill.  *filled is the
  * number of scenarios taken from the candidates.
