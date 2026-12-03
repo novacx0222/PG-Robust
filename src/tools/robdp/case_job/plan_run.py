@@ -21,7 +21,10 @@ that already ran keeps its result.  Before: the library, the conf and pg_hint_pl
 there; how many tasks, how many to run, which asked members the library lacks.  After:
 results / tasks, errors, plans that did not come out as picked.  --status: only the
 counts, no server.  --report: run_unique.py's report (match rates, exec and total
-speedups against m0.pg; total = plan_ms, the planning with the envelope, + exec_ms).
+speedups against m0.pg; total = plan_ms, the planning with the envelope, + exec_ms), on
+the queries that every member (--members, default all) has an exec time for, so that a
+run stopped midway compares them on the same queries (--all_queries: every result);
+--csv FILE: the per-query table.
 """
 import argparse
 import json
@@ -97,6 +100,8 @@ def main():
     ap.add_argument('--library', help='default EXP/library.json')
     ap.add_argument('--members', default='', help='(pg).(tag)s whose plans run, e.g. m0.pg,m5.pen8 (default: all)')
     ap.add_argument('--status', action='store_true', help='print the counts, no server')
+    ap.add_argument('--all_queries', action='store_true', help='--report: every result, not only the queries '
+                    'that every member (--members, default all) has an exec time for')
     run_unique.add_run_args(ap)
     ap.set_defaults(per=200, skip='29', templates=','.join(str(t) for t in range(1, 34)))
     args = ap.parse_args()
@@ -106,6 +111,7 @@ def main():
     args.repair_k = [float(x) for x in args.repair_k.split(',') if x]
     args.shape_repair = [float(x) for x in args.shape_repair.split(',') if x]
     if args.report:
+        args.common = not args.all_queries
         run_unique.report(args)
         return
     lib_path = os.path.abspath(os.path.expanduser(args.library or f'{args.exp}/library.json'))

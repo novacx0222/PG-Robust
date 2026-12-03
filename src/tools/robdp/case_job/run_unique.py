@@ -274,6 +274,33 @@ def plog(args, t, rec):
         f.write(json.dumps(rec) + '\n')
 
 
+def common_rows(rows, args):
+    """the rows of the queries every member ((mode, tag), --members or all) has an exec time for, so that a
+    run stopped midway compares the members on the same queries; prints how many per template"""
+    have = collections.defaultdict(set)       # query -> members with exec_ms
+    every = set()
+    for r in rows.values():
+        for k, v in r.items():
+            if isinstance(v, dict):
+                every.add(f"{r['mode']}.{k}")
+                if 'exec_ms' in v and 'error' not in v:
+                    have[r['query']].add(f"{r['mode']}.{k}")
+    want = set(x for x in (getattr(args, 'members', '') or '').split(',') if x) or every
+    queries = {r['query'] for r in rows.values()}
+    keep = {q for q in queries if want <= have[q]}
+    tmpl = lambda q: q.rsplit('_testing', 1)[0]  # noqa: E731
+    per = collections.Counter(tmpl(q) for q in queries)
+    kept = collections.Counter(tmpl(q) for q in keep)
+    print(f'common queries (every one of {len(want)} members has an exec time): {len(keep)} of {len(queries)}; '
+          'per template kept/with results: ' + ', '.join(
+              f"{t.split('-')[0]}: {kept[t]}/{per[t]}" for t in sorted(per, key=lambda x: int(x.split('-')[0]))))
+    out = {}
+    for key, r in rows.items():
+        if r['query'] in keep:
+            out[key] = {k: v for k, v in r.items() if not isinstance(v, dict) or f"{r['mode']}.{k}" in want}
+    return out
+
+
 def report(args):
     res = load_results(args.out)
     # members from the latest tasks.jsonl: a task that ran earlier may have gained (mode, tag)s since (new tags
@@ -302,6 +329,8 @@ def report(args):
             row[m['tag']] = d
     if members:
         res = {k: r for k, r in res.items() if k in members}
+    if getattr(args, 'common', False):
+        rows = common_rows(rows, args)
     pairs = sum(len(members.get(r['id'], r['members'])) for r in res.values())
     ex = sum(1 for r in res.values() if 'exec_ms' in r and not r.get('reused_from'))
     print(f'{len(res)} tasks for {pairs} (mode, tag) plans; {ex} executed, '
