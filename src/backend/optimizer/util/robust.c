@@ -39,6 +39,7 @@ bool		robust_debug_check_costs = DEFAULT_ROBUST_CHECK_COSTS;
 bool		robust_gather_all = false;
 bool		robust_select = true;
 bool		robust_dominance = false;
+bool		robust_keep_features = true;
 int			robust_join_pairing = ROBUST_PAIRING_NATIVE;
 int			robust_ppi_anchor = ROBUST_PPI_POINT;
 int			add_path_limit = 1;

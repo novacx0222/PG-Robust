@@ -41,6 +41,7 @@ extern PGDLLIMPORT bool robust_debug_check_costs;
 extern PGDLLIMPORT bool robust_gather_all;
 extern PGDLLIMPORT bool robust_select;
 extern PGDLLIMPORT bool robust_dominance;
+extern PGDLLIMPORT bool robust_keep_features;
 extern PGDLLIMPORT int robust_join_pairing;
 extern PGDLLIMPORT int robust_ppi_anchor;
 extern PGDLLIMPORT int add_path_limit;

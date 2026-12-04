@@ -289,6 +289,7 @@ def add_common_args(ap, out=True):
     ap.add_argument('--m3_gucs', default='', help='a=b,... for m3 only, e.g. robust_ec_forest=on')
     ap.add_argument('--m4_gucs', default='', help='a=b,... for m4 only')
     ap.add_argument('--m5_gucs', default='', help='a=b,... for m5 only')
+    ap.add_argument('--m6_gucs', default='', help='a=b,... for m6 only')
 
 
 def main():

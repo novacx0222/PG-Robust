@@ -8,7 +8,8 @@ library of distinct plans (EXP/library.json).
     python3 plan_collect.py --exp EXP --library_only                       # rebuild library.json
 
 Plans: gen_plans.py / plan_hints.py's collection into EXP/plans/<pg>/ (hints.jsonl, plans/,
-scores/, notes.md), on the server started with EXP/conf/<pg>.conf.  For m5, every
+scores/, notes.md), on the server started with EXP/conf/<pg>.conf.  For m5 (and m6, which
+loads m5's envelope files: env_collect.ENV_SOURCE), every
 configuration that runs the envelope rounds (pen*, prob0, mix8) loads them from step 1's
 file (EXP/envelopes/m5/<template>/<query>.jsonl) instead: the same plan and score, without
 the rounds' time.  Before: the envelope settings (meta.json) must be these settings, and
@@ -168,6 +169,11 @@ def main():
     temps = [f'{q}-0' for q in args.templates.split(',') if q and q not in skip]
     plan_hints.check_profiles(args, modes, temps)
     work = [(t, bench.queries_for(args, t)) for t in temps]
+    for mode in modes:
+        link = os.path.join(plans_root(args.out_root), mode)
+        if os.path.islink(link) and not args.status:
+            sys.exit(f'{link} is a link to {os.path.realpath(link)} (exp_fork.py: read-only, from the source '
+                     f'experiment): plan {mode} there, or a new planner here')
     env_dirs = {}
     for mode in modes:
         if not args.no_envelopes and any(plan_hints.tag_needs_envelope(mode, g) for g in plan_hints.tags_of(mode, args)):

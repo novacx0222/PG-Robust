@@ -66,7 +66,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench  # noqa: E402
 import m1m3  # noqa: E402
 from m1m3 import ROOT, Server, shape  # noqa: E402
-from plan_hints import PlanHints, build_info, core_shape, rels_str  # noqa: E402
+from plan_hints import PlanHints, build_info, core_shape, rels_str, unpack_row  # noqa: E402
 
 MEMO_RE = re.compile(r'(?<![A-Za-z])Memoize\(([^)]*)\)')
 ROWS_RE = re.compile(r'\s*Rows\([^)]*\)')
@@ -182,6 +182,8 @@ def load_hints(path):
     rows = collections.OrderedDict()
     for r in bench.jsonl(path):
         rows[r['query']] = r
+    for r in rows.values():
+        unpack_row(r)
     return rows
 
 

@@ -2330,3 +2330,37 @@ profile 本身没有问题：17 个多成员等价类的 42 条森林边全是 S
 - `robust_ec_forest = on` 保留原来的森林模式。S4–S9 的检查脚本是按森林写的，现在显式设 on。子句模式走的是双成员等价类本来就有的子句路径。
 
 缺点：用哪条边仍由第一次构造 joinrel 的那一对输入和成员顺序决定，所以同一查询换种写法，误差场景会变；GEQO 下还要看染色体。一个 k 成员的类只用到 PG 那棵树上的 k−1 条边。
+
+## 36. m6：`robust_keep_features` 开关，以及论文 Table 1 的网格
+
+### 36.1 开关
+
+- **背景**：m5 的 complete 选择在 1 + K 条之外，如果留下的路径里没有不带参数化的、或没有 parallel-safe 的，会各补 1 条（第 22 节）。这对应论文 Algorithm 1 第 11 行“按特性保留 Pareto 集合”。m1（v20）没有这一步，严格只留 1 + K 条。
+- **GUC `robust_keep_features`**（bool，默认 on）：
+  - on：与 m5 逐位相同；
+  - off：严格只留 `add_path_limit + retain_path_limit` 条，同 m1。
+  - precheck 的“不是最好的不带参数化 / parallel-safe 候选”这一条只在 on 时生效；keep 事件新增 `features` 字段。check_s8 的 G2/G3 按这个字段重算。
+- **验证**（本地，2026-12-04）：
+  - make check 215/215；check_s8 `--light --skip-s7` 在 on 和 off 下 G1–G8 全部通过。off 时 G3 报告 11 个 pathlist 没有不带参数化的路径，全在 f5/f6_param_outer 这两个专门测参数化外侧的查询里，PG 的 set_cheapest 取最好的参数化路径。
+  - on：13 个模板 × 3 条 × 11 个配置，429/429 个计划与 m5 相同。
+  - off：每个 join rel 正好留 1 + K 条（on 时 K=0 平均 1.87 条、K=8 平均 9.66 条；JOB 上补的全是 parallel-safe 路径，补不带参数化路径一次也没有发生），但这 429 个最终计划也都和 on 相同。
+- m6 = m5 + 这个开关。envelope 轮不做选择，所以 m6 直接读 m5 的 envelope 文件（`env_collect.ENV_SOURCE`）。
+
+### 36.2 论文 Table 1 的网格（`--configs paper`，117 个 tag）
+
+- 主 objective：ec 3、ep 1、eps 11（λ=1）、qp 12（α=0.85）、rc 6。
+- diversification：上面五个，加 sim 13、ecj 16、mix 14、rand 7、qs 18、es 5。
+- 一律 add 1，有 diversification 时再按 <d> 加 8 条（retain 8）。<d> = <m> 时就是按 <m> 留最好的 9 条，与论文 K=8 一致；之前的 8ep 是 add 8，只有 8 条。
+- 每个主 objective 跑：不做 diversification + off；11 种 diversification × on/off。另外补 eps、qp 不做 diversification + on（exp-m5 只有 ec、ep、rc）。
+- 注意 qp（12）才是论文的 Quant_α[Penalty]；exp-m5 的 wp 是 0（最差 penalty）。
+
+### 36.3 运行方式
+
+- `exp_fork.py` 从 exp-m5 派生新实验目录：
+  - envelope 和 m0/m5 的计划以只读链接接入，脚本拒绝往里写；
+  - conf 和 runs 复制过来，FORK.md 记下每部分的来源和派生时 results.jsonl 的行数；
+  - m6 的计划写到自己的 plans/m6。执行时，计划相同（同一 query、hint、shape）或执行的 hint 相同的，直接复用 exp-m5 的时间。
+- 每个 query 一行的 hints.jsonl 里，同一计划的描述只存一次，后面的 tag 用 `plan_of` 指向它（`plan_hints.pack_row` / `unpack_row`），一行从约 0.8 MB 降到 0.15–0.25 MB。读出来的 library 与不压缩时逐项相同。
+- 命令和时间估计见 `case_job/RUN_M6_PAPER.md`：
+  - 每模板 50 条，单线程规划约 14–16 h；
+  - 新计划的执行约 3–7 h。

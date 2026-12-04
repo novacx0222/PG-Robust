@@ -131,7 +131,8 @@ def finish_args(args, out_root):
         if not os.path.exists(f'{m1m3.INSTALL[m]}/postgres'):
             sys.exit(f'no {m} binaries in {m1m3.INSTALL[m]} (--{m}_bin or --bin)')
     # 'grid': the 15 configurations of m1m3.GRID (ec ... 8rc)
-    args.configs = ','.join(m1m3.GRID if c == 'grid' else c for c in args.configs.split(',') if c)
+    # 'paper': the paper's Table 1 grid (m1m3.PAPER: <m>, <m>_off, <m>_8<d>, <m>_8<d>_off)
+    args.configs = ','.join({'grid': m1m3.GRID, 'paper': m1m3.PAPER}.get(c, c) for c in args.configs.split(',') if c)
     for c in args.configs.split(','):
         if c not in CONFIGS:
             sys.exit(f'unknown configuration {c}; known: {", ".join(CONFIGS)}')

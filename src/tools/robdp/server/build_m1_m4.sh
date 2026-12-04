@@ -3,8 +3,9 @@
 # from the pulled sources, in fresh out-of-tree build directories with --enable-depend (header changes,
 # e.g. m1's Path.score_obj, rebuild every object that uses them).
 #   bash build_m1_m4.sh [ROBDP_HOME (default /home/ubuntu/robdp)] [JOBS (default 4)] [TARGETS (default "m1 m4")]
-# TARGETS: install names; m1 builds PG-Robust, m3 / m4 / m5 build PG-Robust-v2 at its checked-out commit
-# (e.g. "m5" after pulling robdp/m2 at tag robdp-m5 or later: install/m4 keeps m4).
+# TARGETS: install names; m1 builds PG-Robust, m3 / m4 / m5 / m6 build PG-Robust-v2 at its checked-out commit
+# (e.g. "m5" after pulling robdp/m2 at tag robdp-m5 or later: install/m4 keeps m4; "m6" for robust_keep_features:
+# install/m5 keeps m5, whose binary md5 the saved envelopes are checked against).
 # The server on PGDATA must be stopped first: make install replaces the binaries it runs.
 set -euo pipefail
 R=${1:-/home/ubuntu/robdp}
@@ -32,7 +33,7 @@ build() {   # build <source dir> <install name>
 for t in ${3:-m1 m4}; do
     case $t in
         m1) build PG-Robust m1 ;;
-        m3|m4|m5) build PG-Robust-v2 "$t" ;;
-        *) echo "unknown target $t (m1, m3, m4, m5)"; exit 1 ;;
+        m3|m4|m5|m6) build PG-Robust-v2 "$t" ;;
+        *) echo "unknown target $t (m1, m3, m4, m5, m6)"; exit 1 ;;
     esac
 done

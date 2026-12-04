@@ -148,6 +148,7 @@ class Stats:
         self.cands = 0
         self.kept = 0
         self.unparam = 0            # complete selections that needed the rescue
+        self.param_only = 0         # robust_keep_features off: pathlists without an unparameterized path
         self.safe = 0               # ... that kept a parallel-safe path for want of one
         self.param_kept = 0         # parameterized paths among the kept
         self.gathers = 0            # Gather candidates checked
@@ -265,14 +266,15 @@ def check_keep(name, k, paths, env, cfg, st):
         rest = sorted((i for i in range(n) if by[i] == 'no'), key=lambda i: (ret[i], mt[i]) + pt[i] + (i,))
         for i in rest[:retain]:
             by[i] = 'retain'
-    if not k['partial'] and not any(by[i] != 'no' and cands[i]['param'] is None for i in range(n)):
+    feats = k.get('features', True)        # robust_keep_features (off: exactly limit + retain, as v20)
+    if feats and not k['partial'] and not any(by[i] != 'no' and cands[i]['param'] is None for i in range(n)):
         for i in order:
             if cands[i]['param'] is None:
                 by[i] = 'unparam'
                 st.unparam += 1
                 break
-    if not k['partial'] and not any(by[i] != 'no' and cands[i]['param'] is None and cands[i]['parallel_safe']
-                                    for i in range(n)):
+    if feats and not k['partial'] and not any(by[i] != 'no' and cands[i]['param'] is None and
+                                              cands[i]['parallel_safe'] for i in range(n)):
         for i in order:
             if cands[i]['param'] is None and cands[i]['parallel_safe']:
                 by[i] = 'safe'
@@ -285,7 +287,7 @@ def check_keep(name, k, paths, env, cfg, st):
         return
     st.kept += len(kept)
     st.param_kept += sum(1 for i in kept if cands[i]['param'] is not None)
-    if not k['partial'] and any(c['param'] is None for c in cands) and \
+    if feats and not k['partial'] and any(c['param'] is None for c in cands) and \
             not any(cands[i]['param'] is None for i in kept):
         bad.append(('G3', '%s: no unparameterized path kept' % where))
 
@@ -303,6 +305,11 @@ def check_pathlist(name, pl, paths, last_keep, st):
     if pl['partial'] != (kp['kept'] if kp else []):
         bad.append(('G3', '%s %s: partial_pathlist %s, kept %s' % (name, rels, pl['partial'], kp and kp['kept'])))
     first = next((i for i in kc['kept'] if paths[i]['param'] is None), None)
+    if first is None and not kc.get('features', True):
+        # robust_keep_features off (as v20): no unparameterized path may be kept; set_cheapest then takes the
+        # best parameterized one
+        first = pl['cheapest_total'] if pl['cheapest_total'] in kc['kept'] else -1
+        st.param_only += 1
     if pl['cheapest_total'] != first:
         bad.append(('G3', '%s %s: cheapest total %s, first unparameterized kept %s'
                     % (name, rels, pl['cheapest_total'], first)))
@@ -492,10 +499,10 @@ def main():
                  cfg['pairing'], st.keeps, st.cands, st.kept, st.param_kept, st.level1, envs, st.noenv,
                  st.filled))
     g3 = probs('G3')
-    allok &= report('G3', not g3 and total.pathlists > 0 and total.unparam > 0,
+    allok &= report('G3', not g3 and total.pathlists > 0 and (total.unparam > 0 or total.param_only > 0),
                     '%d pathlists = the kept paths in order, cheapest total the first unparameterized; '
                     '%d complete selections kept the best unparameterized path for want of one (P2), '
-                    '%d the best parallel-safe one' % (total.pathlists, total.unparam, total.safe) if not g3 else '%d failures: %s' % (len(g3), '; '.join(g3[:4])))
+                    '%d the best parallel-safe one; %d pathlists with no unparameterized path (robust_keep_features off)' % (total.pathlists, total.unparam, total.safe, total.param_only) if not g3 else '%d failures: %s' % (len(g3), '; '.join(g3[:4])))
     g4 = probs('G4')
     child_ok = total.child > 0 and total.child_envs > 0 and per['A'][0].child_env == per['A'][0].child
     allok &= report('G4', not g4 and total.gathers > 0 and child_ok,

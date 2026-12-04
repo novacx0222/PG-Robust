@@ -857,7 +857,7 @@ robust_precheck_join(PlannerInfo *root, RelOptInfo *joinrel, bool partial,
 		  objective_of(retain_strategy_id, total, startup, point, k->envelope)))
 		return true;
 	/* not the best unparameterized (parallel-safe) candidate */
-	if (!partial && !parameterized)
+	if (!partial && !parameterized && robust_keep_features)
 	{
 		if (!(k->best_unparam < bound))
 			return true;
@@ -1398,6 +1398,7 @@ dump_keep(PlannerInfo *root, RelOptInfo *rel, bool partial, int limit,
 	robust_dump_int(&d, "objective", main_objective_id);
 	robust_dump_int(&d, "strategy", retain_strategy_id);
 	robust_dump_bool(&d, "envelope", had_envelope);
+	robust_dump_bool(&d, "features", robust_keep_features);
 	robust_dump_int(&d, "filled", filled);
 	robust_dump_int(&d, "prechecked", prechecked);
 	dump_ids_scores(&d, "cands", c, n, true, false);
@@ -1499,8 +1500,9 @@ selection_envelope(List *list, bool partial, int retain,
  *		Keep the paths of rel's pathlist (or partial_pathlist) the objectives
  *		select, scored, in the order of the main objective: 'limit' by the
  *		main objective, then 'retain' by the retain strategy, then (pathlist
- *		only) the best unparameterized candidate if none was kept, and the
- *		best parallel-safe unparameterized one if none was kept.  A limit
+ *		only, with robust_keep_features) the best unparameterized candidate
+ *		if none was kept, and the best parallel-safe unparameterized one if
+ *		none was kept.  A limit
  *		of at least the number of candidates keeps them all: the relation is
  *		only scored.  'envelope' is the relation's, for its complete or its
  *		partial paths, or NULL; the scenarios it lacks are taken from the
@@ -1573,8 +1575,11 @@ robust_select_paths(PlannerInfo *root, RelOptInfo *rel, bool partial,
 		pfree(rest);
 	}
 
-	/* A complete plan: the best unparameterized path if none is kept */
-	if (!partial)
+	/*
+	 * A complete plan: the best unparameterized path if none is kept
+	 * (robust_keep_features; off keeps exactly limit + retain, as v20)
+	 */
+	if (!partial && robust_keep_features)
 	{
 		bool		have = false;
 

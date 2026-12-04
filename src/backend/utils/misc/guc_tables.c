@@ -1167,6 +1167,18 @@ struct config_bool ConfigureNamesBool[] =
 		NULL, NULL, NULL
 	},
 	{
+		{"robust_keep_features", PGC_USERSET, DEVELOPER_OPTIONS,
+			gettext_noop("Keeps, besides the selected paths, the best unparameterized and the best parallel-safe "
+						 "unparameterized path of a relation when none was selected."),
+			gettext_noop("When off, a complete selection keeps exactly add_path_limit + retain_path_limit "
+						 "paths, as v20 did."),
+			GUC_NOT_IN_SAMPLE | GUC_EXPLAIN
+		},
+		&robust_keep_features,
+		true,
+		NULL, NULL, NULL
+	},
+	{
 		{"enable_async_append", PGC_USERSET, QUERY_TUNING_METHOD,
 			gettext_noop("Enables the planner's use of async append plans."),
 			NULL,

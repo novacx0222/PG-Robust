@@ -235,7 +235,8 @@ def describe(plan):
 
 DESC = {'m0': 'stock PostgreSQL 16.2', 'm1': 'v20, the robust planner of the paper (PG-Robust robdp/m1)',
         'm3': 'the m2 rewrite at tag robdp-m3', 'm4': 'the m2 rewrite at tag robdp-m4: m3 with robust_ppi_anchor = point',
-        'm5': 'the m2 rewrite at tag robdp-m5: m4 with the top-join scores, C* for a missing C*_p, envelope files'}
+        'm5': 'the m2 rewrite at tag robdp-m5: m4 with the top-join scores, C* for a missing C*_p, envelope files',
+        'm6': 'm5 with robust_keep_features (on: m5; off: exactly add_path_limit + retain_path_limit paths, as v20)'}
 
 
 def outdir(args, mode):
@@ -335,9 +336,40 @@ def notes_end(d, n, errors, unstable, hours):
                 f"{unstable} unstable plans\n")
 
 
+# A plan's description (describe()): in a hints.jsonl line only the first tag of a query with that plan carries
+# it; a later tag with the same plan has 'plan_of': that tag instead (with 100+ tags per query, as m1m3.PAPER,
+# the lines would otherwise be ~1 MB).  unpack_row restores the fields (the same string objects).
+PLAN_FIELDS = ('hint', 'hint_rows', 'hint_rows_div', 'core', 'shape', 'workers', 'cost', 'warnings')
+
+
+def pack_row(row):
+    """the hints.jsonl line of a row: repeated plan descriptions replaced by 'plan_of'"""
+    out, first = {}, {}
+    for k, v in row.items():
+        if isinstance(v, dict) and 'error' not in v and 'plan_of' not in v and all(f in v for f in PLAN_FIELDS[:5]):
+            key = json.dumps([v.get(f) for f in PLAN_FIELDS])
+            if key in first:
+                v = dict({f: x for f, x in v.items() if f not in PLAN_FIELDS}, plan_of=first[key])
+            else:
+                first[key] = k
+        out[k] = v
+    return out
+
+
+def unpack_row(row):
+    """a hints.jsonl line with its 'plan_of' tags given their plan's fields again"""
+    for k, v in row.items():
+        if isinstance(v, dict) and 'plan_of' in v:
+            ref = row[v['plan_of']]
+            row[k] = dict({f: ref[f] for f in PLAN_FIELDS if f in ref},
+                          **{f: x for f, x in v.items() if f != 'plan_of'})
+    return row
+
+
 def load_last(out):
-    """the last hints.jsonl line of every (mode, query): {'mode|query': row}"""
-    return {f"{r['mode']}|{r['query']}": r for r in bench.jsonl(f'{out}/hints.jsonl')}
+    """the last hints.jsonl line of every (mode, query): {'mode|query': row}, unpacked"""
+    last = {f"{r['mode']}|{r['query']}": r for r in bench.jsonl(f'{out}/hints.jsonl')}
+    return {k: unpack_row(r) for k, r in last.items()}
 
 
 def missing_tags(row, tags, redo_errors):
@@ -393,7 +425,7 @@ def save_plan(d, t, name, tag, p):
 # retain strategies (those, or diversifiers 7 and 16) that do not compare to the envelope
 NO_ENVELOPE = {2, 3, 4, 5, 8, 17, 18}
 NO_ENVELOPE_RETAIN = NO_ENVELOPE | {7, 16}
-ENVELOPE_MODES = ('m5',)   # binaries with robust_envelope_load_file
+ENVELOPE_MODES = ('m5', 'm6')   # binaries with robust_envelope_load_file
 
 
 def tag_needs_envelope(mode, tag):
@@ -521,7 +553,7 @@ def collect(args):
                         else:
                             row[tag] = dict(error=str(e)[-500:])
                         stats[mode][1] += 1
-                res[mode].write(json.dumps(row) + '\n')
+                res[mode].write(json.dumps(pack_row(row)) + '\n')
                 res[mode].flush()
                 stats[mode][0] += 1
                 n += 1

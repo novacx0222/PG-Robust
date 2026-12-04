@@ -54,8 +54,17 @@ def md5_file(path):
     return h.hexdigest()
 
 
+# Modes that plan with another mode's envelope files: m6 = m5 + robust_keep_features, which acts only in the
+# main pass's selection; the envelope rounds select nothing, so m5's rounds and files are m6's too (m6 with
+# the switch on plans as m5 bit for bit).  env_collect.py does not run these modes; plan_collect.py checks
+# and loads the source mode's envelopes, its fingerprint (the m5 binary's md5 included) as it was saved.
+ENV_SOURCE = {'m6': 'm5'}
+
+
 def fingerprint(args, mode):
-    """what the envelope depends on (plan_collect.py compares it with meta.json)"""
+    """what the envelope depends on (plan_collect.py compares it with meta.json); for a mode of ENV_SOURCE, its
+    source mode's"""
+    mode = ENV_SOURCE.get(mode, mode)
     return dict(
         mode=mode, postgres_md5=md5_file(f'{m1m3.INSTALL[mode]}/postgres'),
         paper_conf_md5=md5_file(args.conf), parallel=args.parallel, set=args.set,
@@ -66,7 +75,7 @@ def fingerprint(args, mode):
 
 
 def env_dir(exp, mode):
-    return os.path.join(exp, 'envelopes', mode)
+    return os.path.join(exp, 'envelopes', ENV_SOURCE.get(mode, mode))
 
 
 def check_meta(d, fp, write):
@@ -210,6 +219,8 @@ def main():
     for m in modes:
         if m not in plan_hints.ENVELOPE_MODES:
             sys.exit(f'--pg {m}: envelope files need {"/".join(plan_hints.ENVELOPE_MODES)} binaries')
+        if m in ENV_SOURCE:
+            sys.exit(f'--pg {m} plans with the envelopes of {ENV_SOURCE[m]}: run env_collect.py --pg {ENV_SOURCE[m]}')
     if not plan_hints.tag_needs_envelope(modes[0], args.env_config):
         sys.exit(f'--env_config {args.env_config} does not run the envelope rounds: take pen0, pen8 or prob0')
     skip = set(args.skip.split(',')) - {''}
@@ -218,6 +229,8 @@ def main():
     work = [(t, bench.queries_for(args, t)) for t in temps]
     for mode in modes:
         d = env_dir(args.out_root, mode)
+        if os.path.islink(d) and not args.status:
+            sys.exit(f'{d} is a link to {os.path.realpath(d)} (exp_fork.py: read-only, from the source experiment)')
         check_meta(d, fingerprint(args, mode), write=not args.status)
         before = print_status(d, work, f'== {mode} before')
         if args.status or before[0] == sum(before):

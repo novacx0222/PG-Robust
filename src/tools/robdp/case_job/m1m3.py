@@ -53,7 +53,7 @@ ROOT = os.environ.get('ROBDP_HOME', os.path.expanduser('~/RobDP'))
 
 def default_bin(mode):
     """<ROOT>/install/<mode>/bin, else the local build names of m1 / m3"""
-    legacy = {'m1': 'p0-release', 'm3': 'v2-release', 'm4': 'v2-release', 'm5': 'v2-release'}
+    legacy = {'m1': 'p0-release', 'm3': 'v2-release', 'm4': 'v2-release', 'm5': 'v2-release', 'm6': 'v2-release'}
     for name in (mode, legacy.get(mode)):
         if name and os.path.isdir(f'{ROOT}/install/{name}/bin'):
             return f'{ROOT}/install/{name}/bin'
@@ -63,8 +63,10 @@ def default_bin(mode):
 INSTALL = {}   # mode -> bin directory, from --m0_bin / --m1_bin / --m3_bin / --m4_bin
 # m0: stock PostgreSQL; m1: v20 (p0); m3: m2 at tag robdp-m3; m4: robdp-m4, m3 with
 # robust_ppi_anchor = point as its default; m5: robdp-m5, m4 with the top-join scores, C* for a missing C*_p
-# and the envelope files (robust_envelope_save_file / _load_file).  m3, m4 and m5 take the same settings.
-MODES = ('m0', 'm1', 'm3', 'm4', 'm5')
+# and the envelope files (robust_envelope_save_file / _load_file); m6: m5 with the GUC robust_keep_features (on:
+# m5 bit for bit; off: a complete selection keeps exactly add_path_limit + retain_path_limit paths, as v20).
+# m3 ... m6 take the same settings.
+MODES = ('m0', 'm1', 'm3', 'm4', 'm5', 'm6')
 TEMPLATES = ','.join(str(t) for t in range(1, 34) if t != 29)   # 29: its released sample-50.csv is another script's
 LOCAL16 = '1,2,3,4,5,11,12,13,14,21,22,23,27,28,32,33'   # the templates of the laptop's 14-table imdb
 # name: (main objective, retain strategy, retain_path_limit, add_path_limit), as case_job/ep8.py
@@ -79,6 +81,31 @@ for _k in (1, 4, 8):
     for _n, _o in GRID_OBJECTIVES.items():
         CONFIGS[f"{'' if _k == 1 else _k}{_n}"] = (_o, 0, 0, _k)
 GRID = ','.join(f"{'' if k == 1 else k}{n}" for k in (1, 4, 8) for n in GRID_OBJECTIVES)
+# The paper's Table 1 grid (RobDP Section 6.1.1, Algorithm 1: P(U) = P_local(U) + DV(Pi(U), K)): a main
+# objective <m> without diversification (add_path_limit 1), or its best path plus K = 8 more by the
+# diversification <d> (add_path_limit 1, retain_path_limit 8, retain_strategy_id <d>; <d> = <m>: the 9 best by
+# <m>).  Tags <m>, <m>_8<d>; the suffix _off adds robust_keep_features = off (m6 or later): no best
+# unparameterized / parallel-safe path beyond the 1 + K, as v20.  The score is the main objective's.
+#   <m>: ec E[Cost] (3), ep E[Penalty] (1), eps E[Penalty] + lambda Stdev (11, robust_penalty_lambda),
+#        qp Quant_alpha[Penalty] (12, robust_quantile_alpha), rc ProbNoPenalty as the penalty count (6)
+#   <d>: those five, sim Similarity (13), ecj E[Cost]-Join (16), mix Mix (14), rand Rand (7),
+#        qs Quant_alpha[startup cost] (18), es E[startup cost] (5)
+PAPER_MAIN = {'ec': 3, 'ep': 1, 'eps': 11, 'qp': 12, 'rc': 6}
+PAPER_DV = {'ec': 3, 'ep': 1, 'eps': 11, 'qp': 12, 'rc': 6, 'sim': 13, 'ecj': 16, 'mix': 14, 'rand': 7,
+            'qs': 18, 'es': 5}
+TAG_GUCS = {}   # tag -> {GUC: value} beyond CONFIGS' four (robust modes m3 ... m6 only)
+for _m, _o in PAPER_MAIN.items():
+    CONFIGS.setdefault(_m, (_o, 0, 0, 1))
+    CONFIGS[f'{_m}_off'] = (_o, 0, 0, 1)
+    TAG_GUCS[f'{_m}_off'] = {'robust_keep_features': 'off'}
+    for _d, _s in PAPER_DV.items():
+        CONFIGS[f'{_m}_8{_d}'] = CONFIGS[f'{_m}_8{_d}_off'] = (_o, _s, 8, 1)
+        TAG_GUCS[f'{_m}_8{_d}_off'] = {'robust_keep_features': 'off'}
+# --configs paper: per main objective, no diversification with the switch off, then each <d> on and off;
+# eps and qp also without diversification and the switch on (m5's grid has ec, ep and rc, not those two)
+PAPER = ','.join([t for _m in PAPER_MAIN for t in
+                  ([_m] if _m in ('eps', 'qp') else []) + [f'{_m}_off'] +
+                  [f'{_m}_8{_d}{x}' for _d in PAPER_DV for x in ('', '_off')]])
 
 
 def norm(sql):
@@ -114,6 +141,10 @@ def robust_sets(mode, prof, cfg, args):
     else:
         kv.update(robust_search='on', robust_select='on', robust_final_path_limit='1',
                   robust_dominance='off', robust_penalty_tau='0.2', robust_envelope='on')
+    if cfg in TAG_GUCS:
+        if mode == 'm1':
+            sys.exit(f'configuration {cfg} needs m6 or later (its GUCs {TAG_GUCS[cfg]}), not m1')
+        kv.update(TAG_GUCS[cfg])
     for x in args.extra_gucs.split(','):
         if x:
             k, v = x.split('=', 1)
