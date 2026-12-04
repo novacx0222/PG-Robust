@@ -1,8 +1,8 @@
 """Planner scores of an experiment's plans (plan_collect.py's EXP/library.json), compared across the
 configurations, as CSV.
 
-    python3 score_report.py --exp EXP [--members m5.ec,m5.ep,...] [--base m5.ec] [--templates ...]
-        [--top complete|used] [--out DIR] [--no_rebuild]
+    python3 score_report.py --exp EXP [--members m0.pg,m5.ec,m5.ep,...] [--base m5.ec] [--templates ...]
+        [--top complete|used] [--exec_base m0.pg] [--out DIR] [--no_rebuild]
 
 The library is rebuilt from EXP/plans/*/hints.jsonl first (--no_rebuild: as it is), so a step 2
 that is still running or was stopped is reported as far as it got.
@@ -46,6 +46,14 @@ Writes to --out (default EXP/report):
                without a penalty).  The K values of a family are over the same queries: those
                that each K has the value for.  The .csv has one line per (template, member),
                with n and dropped (its queries left out as another K has no value).
+  tables_by_template.md, table1_exec_speedup.csv, table2_plan_exec_speedup.csv, table3_score.csv
+               three tables per template (and gmean, total) and configuration family, a cell = the
+               K values, over the same queries: those every member has an exec time for (step 3;
+               a run stopped midway counts as far as it got).  1: the exec speedup over
+               --exec_base (gmean over the queries of base / member; total: sum / sum); 2: the
+               same of planning (plan_ms, with the envelope rounds' time) + exec; 3: by_template's
+               score over those queries.  Without exec times: table 3 alone, over every query.
+               The CSVs: a column per family and K (ec_K1, ec_K4, ec_K8, ...).
 
 The scores compare the members of a query on one scale: same scenarios, and for the penalty
 objectives (0, 1, 6) the same envelope.  A member that did not load the envelope (ec, wc: their
@@ -299,6 +307,98 @@ def by_template(rows):
     return long, md
 
 
+def exec_common(rows):
+    """the queries every member of the report has an exec time for (step 3), as plan_run.py --report"""
+    members = {r['member'] for r in rows}
+    have = collections.defaultdict(set)
+    for r in rows:
+        if r['exec_ms'] is not None and r['exec_ms'] > 0:
+            have[r['query']].add(r['member'])
+    return {q for q, ms in have.items() if ms == members}
+
+
+def exec_table(rows, base, total):
+    """per template (and gmean, total), per configuration family, each K's speedup over --exec_base: the
+    gmean over the queries of base / member (total: sum of base / sum of member), of exec_ms, or of
+    plan_ms + exec_ms ('total').  Returns (wide rows, markdown lines)"""
+    fam = collections.defaultdict(dict)
+    for r in rows:
+        if r['objective'] != '' and r['K'] != '':
+            fam[(r['mode'], family(r['tag']))][int(r['K'])] = r['member']
+    fams = sorted(fam, key=lambda f: (f[0], tag_order(min(fam[f].items())[1].split('.', 1)[1])))
+    modes = {f[0] for f in fams}
+    label = {f: (f[1] if len(modes) == 1 else f'{f[0]}.{f[1]}') for f in fams}
+    t_of = lambda r: r['exec_ms'] + (r['plan_ms'] or 0.0) if total else r['exec_ms']  # noqa: E731
+    by = collections.defaultdict(dict)        # member -> {query: (time, template)}
+    for r in rows:
+        by[r['member']][r['query']] = (t_of(r), r['template'])
+    temps = sorted({r['template'] for r in rows}, key=lambda t: int(t.split('-')[0]))
+    wide, md = [], []
+    for t in temps + ['gmean', 'total']:
+        qs = [q for q, (_, tt) in by[base].items() if t in ('gmean', 'total') or tt == t]
+        b = [by[base][q][0] for q in qs]
+        w = dict(template=t.split('-')[0] if '-' in t else t, n=len(qs),
+                 base_ms=sum(b) if t == 'total' else gmean(b))
+        cells = []
+        for f in fams:
+            xs = []
+            for K in sorted(fam[f]):
+                m = [by[fam[f][K]][q][0] for q in qs]
+                x = sum(b) / sum(m) if t == 'total' else gmean([u / v for u, v in zip(b, m)])
+                xs.append(x)
+                w[f'{label[f]}_K{K}'] = x
+            cells.append('/'.join(f'{x:.2f}' for x in xs))
+        wide.append(w)
+        bt = f"{w['base_ms'] / 1e3:.0f}s" if t == 'total' else f"{w['base_ms']:.0f}ms"
+        md.append(f"| {w['template']} | {w['n']} | {bt} | " + ' | '.join(cells) + ' |')
+    head = ['template', 'n', base] + [f"{label[f]} (K {'/'.join(str(k) for k in sorted(fam[f]))})" for f in fams]
+    return wide, ['| ' + ' | '.join(head) + ' |', '|' + '---|' * len(head)] + md
+
+
+def wide_of(long):
+    """by_template's long rows as one row per template, a column per (family, K)"""
+    out = collections.OrderedDict()
+    for x in long:
+        w = out.setdefault(x['template'], collections.OrderedDict(template=x['template'], n=x['n']))
+        w['n'] = max(w['n'], x['n'])
+        w[f"{x['family']}_K{x['K']}"] = x['value']
+    return list(out.values())
+
+
+def write_tables(out, rows, base, top):
+    """table 1 / 2: exec and planning + exec speedups over base, table 3: the score (by_template), all
+    over the queries every member has an exec time for (table 3 alone, over every query, without step 3
+    results): table1_exec_speedup.csv, table2_plan_exec_speedup.csv, table3_score.csv,
+    tables_by_template.md.  Returns the number of those queries (0: no step 3 results)"""
+    common = exec_common(rows) if any(r['member'] == base for r in rows) else set()
+    doc = []
+    if common:
+        rc = [r for r in rows if r['query'] in common]
+        for i, total, title in ((1, False, 'exec time'), (2, True, 'planning + exec time')):
+            wide, md = exec_table(rc, base, total)
+            write_csv(f"{out}/table{i}_{'plan_exec' if total else 'exec'}_speedup.csv", wide)
+            doc += [f'### Table {i}: speedup over {base}, {title} (cell: the K values; > 1: faster than {base})',
+                    ''] + md + ['']
+    else:
+        rc = rows
+    long, md = by_template(rc)
+    write_csv(f'{out}/table3_score.csv', wide_of(long))
+    doc += [f'### Table 3: score of the --top {top} path by each configuration\'s own main objective (cell: the '
+            'K values; lower is better, but ProbNoPenalty)', ''] + md + ['']
+    doc += [f'Over {len(common)} queries: those every configuration has an exec time for (step 3).' if common else
+            'No step 3 results for every configuration: table 3 alone, over every query.',
+            (f'Tables 1-2: per template and gmean, the geometric mean over the queries of {base} / configuration; '
+            f'total: the sum of {base} / the sum of the configuration; the {base} column: its gmean (ms), its sum '
+            '(s) in total; planning time = plan_ms (with the envelope rounds\' time).  ' if common else '') +
+            'Table 3: per template the '
+            'mean; gmean (penalties: of x + 1, minus 1; ProbNoPenalty: the mean); total the sum (ProbNoPenalty: '
+            'the share of all the scenarios).  CSV: one column per configuration family and K (e.g. ec_K1, '
+            'ec_K4, ec_K8); base_ms: the gmean, or the sum in total, in ms.']
+    with open(f'{out}/tables_by_template.md', 'w') as f:
+        f.write('\n'.join(doc) + '\n')
+    return len(common)
+
+
 def write_csv(path, rows):
     if not rows:
         return
@@ -317,6 +417,7 @@ def main():
     ap.add_argument('--exp', required=True)
     ap.add_argument('--members', default='', help='<pg>.<tag>s to report (default: all in the library)')
     ap.add_argument('--base', default='m5.ec', help='member the others are compared with (better/equal/worse)')
+    ap.add_argument('--exec_base', default='m0.pg', help='member the exec speedups (tables 1-2) are over')
     ap.add_argument('--templates', default='', help='e.g. 1,2,3 (default: all)')
     ap.add_argument('--out', help='default EXP/report')
     ap.add_argument('--no_rebuild', action='store_true', help='use EXP/library.json as it is')
@@ -356,7 +457,11 @@ def main():
     nq = len({r['query'] for r in rows})
     print(f'{len(rows)} (query, member) rows, {nq} queries; step 3 results for '
           f'{sum(r["exec_ms"] is not None for r in rows)} of them')
-    print(f'wrote {out}/scores.csv, summary.csv, by_template.csv, by_template.md\n')
+    print(f'wrote {out}/scores.csv, summary.csv, by_template.csv, by_template.md')
+    nc = write_tables(out, rows, args.exec_base, args.top)
+    print(f'wrote {out}/tables_by_template.md, ' + ('table1_exec_speedup.csv, table2_plan_exec_speedup.csv, '
+          f'table3_score.csv: over the {nc} queries every member has an exec time for' if nc else
+          f'table3_score.csv (no exec times of {args.exec_base} and every member: no tables 1-2)') + '\n')
     print('\n'.join(md[:2] + md[-2:]))
     print(f'(--top {args.top}) by_template: per template the mean of each configuration\'s own main objective '
           '(objective 6: '
