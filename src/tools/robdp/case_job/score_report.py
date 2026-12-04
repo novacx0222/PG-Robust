@@ -43,9 +43,19 @@ Writes to --out (default EXP/report):
                (e.g. 1/4/8), and the change from the smallest to the largest K (ProbNoPenalty: in
                points); last rows: gmean (penalties: of x + 1, minus 1; ProbNoPenalty: the mean)
                and total over all queries (ProbNoPenalty: the share of all the queries' scenarios
-               without a penalty).  The K values of a family are over the same queries: those
+               without a penalty); last row: the paper's Table 1 metric (paper_improvement), per K
+               the mean over the templates of the % improvement over the smallest K (+ = better,
+               ProbNoPenalty as a relative %), while the Δ column above is the change (− = lower).  The K values of a family are over the same queries: those
                that each K has the value for.  The .csv has one line per (template, member),
                with n and dropped (its queries left out as another K has no value).
+  paper_improvement.md / .csv, paper_improvement_by_template.csv
+               the paper's Table 1 metric (Section 6.1.1): per family, each K against the smallest
+               K: per template the mean score (as in by_template), its % improvement (lower is
+               better; ProbNoPenalty: higher), then the plain mean over the templates; No = the
+               smallest K's mean over all queries.  A baseline mean of 0: 0% if it stays 0, left
+               out if it becomes non-0 (no percentage); a mean that becomes 0: +100%.
+               Note: the paper's K retains extra plans by a diversification function (retain_path_
+               limit); the grid's K is add_path_limit (the best K by the main objective).
   tables_by_template.md, table1_exec_speedup.csv, table2_plan_exec_speedup.csv, table3_score.csv
                three tables per template (and gmean, total) and configuration family, a cell = the
                K values, over the same queries: those every member has an exec time for (step 3;
@@ -299,12 +309,74 @@ def by_template(rows):
                 f'{(b - a) * 100:+.1f}pp' if o == 6 else \
                 f'{(b / a - 1) * 100:+.1f}%' if a else ('0' if b == 0 else 'n/a')
         table.append(line)
+    # the paper's Table 1 metric: per K, the mean over the templates of the % improvement of the template's
+    # mean score over the smallest K's (+ = better)
+    prow, _, _ = paper_improvement(long)
+    line = dict(template='paper avg improvement')
+    for f in fams:
+        rs = {r['K']: r['avg_improvement_pct'] for r in prow if r['family'] == label[f]}
+        ks = sorted(fam[f])
+        fmt = lambda x: '-' if x is None else f'{x:+.1f}%'  # noqa: E731
+        line[label[f]] = '/'.join(['base'] + [fmt(rs.get(k)) for k in ks[1:]]) if len(ks) > 1 else ''
+        line[f'{label[f]} Δ'] = fmt(rs.get(ks[-1])) if len(ks) > 1 else ''
+    table.append(line)
     cols = list(table[0])
     ks_of = {label[f]: '/'.join(str(k) for k in sorted(fam[f])) for f in fams}
     head = ' | '.join(f'{c} (K {ks_of[c]})' if c in ks_of else c for c in cols)
     md = [f'| {head} |', '|' + '---|' * len(cols)] + ['| ' + ' | '.join(str(r[c]) for c in cols) + ' |'
                                                       for r in table]
     return long, md
+
+
+def paper_improvement(long):
+    """the paper's Table 1 metric (RobDP, Section 6.1.1): per configuration family, each K's score is
+    compared with the smallest K's (the no-diversification baseline): per template the mean score over
+    its queries (by_template's), the percentage improvement of that mean (lower is better; ProbNoPenalty:
+    higher), then the arithmetic mean of the improvements over the templates.  A baseline mean of 0
+    that stays 0 counts as 0%; one that becomes non-0 has no percentage and is left out (skipped); a
+    mean that becomes 0 is a 100% improvement.  No = the baseline's mean over all
+    the queries.  Returns (rows: one per family and K > smallest, per-template rows, markdown lines)"""
+    by = collections.defaultdict(dict)        # (family, K) -> {template: (value, n, objective)}
+    for x in long:
+        if x['template'].isdigit():
+            by[(x['family'], x['K'])][x['template']] = (x['value'], x['n'], x['objective'])
+    fams = list(dict.fromkeys(f for f, _ in by))
+    rows, per = [], []
+    for f in fams:
+        ks = sorted(k for g, k in by if g == f)
+        base = by[(f, ks[0])]
+        o = next(iter(base.values()))[2]
+        pts = [(v, n) for v, n, _ in base.values() if v is not None]
+        no = sum(v * n for v, n in pts) / sum(n for _, n in pts) if pts else None
+        for k in ks[1:]:
+            imp, skipped = {}, 0
+            for t, (vb, _, _) in base.items():
+                vk = by[(f, k)].get(t, (None,))[0]
+                if vb is None or vk is None or (vb == 0 and vk != 0):
+                    skipped += 1        # no value, or from 0 to non-0: no percentage
+                    continue
+                imp[t] = 0.0 if vb == 0 else 100.0 * ((vk - vb) if o == 6 else (vb - vk)) / vb
+            per += [dict(family=f, K=k, template=t, base=base[t][0], value=by[(f, k)][t][0], improvement_pct=v)
+                    for t, v in imp.items()]
+            rows.append(dict(family=f, objective=o, K_base=ks[0], K=k, no=no, templates=len(imp), skipped=skipped,
+                             avg_improvement_pct=statistics.mean(imp.values()) if imp else None,
+                             improved=sum(v > 0 for v in imp.values()), worse=sum(v < 0 for v in imp.values())))
+    kk = sorted({r['K'] for r in rows})
+    md = ['| family | objective | No (K %s, mean over queries) | ' % '/'.join(sorted({str(r['K_base']) for r in rows})) +
+          ' | '.join(f'K={k}' for k in kk) + ' | templates (improved / worse / skipped) |',
+          '|' + '---|' * (len(kk) + 4)]
+    for f in fams:
+        rs = {r['K']: r for r in rows if r['family'] == f}
+        if not rs:
+            continue
+        r0 = next(iter(rs.values()))
+        no = '-' if r0['no'] is None else f"{100 * r0['no']:.1f}%" if r0['objective'] == 6 else f"{r0['no']:,.0f}"
+        cells = ['-' if k not in rs or rs[k]['avg_improvement_pct'] is None else f"{rs[k]['avg_improvement_pct']:+.1f}%"
+                 for k in kk]
+        last = rs[max(rs)]
+        md.append(f"| {f} | {r0['objective']} | {no} | " + ' | '.join(cells) +
+                  f" | {last['templates']} ({last['improved']} / {last['worse']} / {last['skipped']}) |")
+    return rows, per, md
 
 
 def exec_common(rows):
@@ -457,7 +529,15 @@ def main():
     nq = len({r['query'] for r in rows})
     print(f'{len(rows)} (query, member) rows, {nq} queries; step 3 results for '
           f'{sum(r["exec_ms"] is not None for r in rows)} of them')
-    print(f'wrote {out}/scores.csv, summary.csv, by_template.csv, by_template.md')
+    prow, pper, pmd = paper_improvement(long)
+    write_csv(f'{out}/paper_improvement.csv', prow)
+    write_csv(f'{out}/paper_improvement_by_template.csv', pper)
+    with open(f'{out}/paper_improvement.md', 'w') as f:
+        f.write('Average improvement of each K over the smallest K (the paper\'s Table 1: per template the mean '
+                'score over its queries, the % improvement of that mean, then the arithmetic mean over the '
+                'templates; + = better, ProbNoPenalty: higher is better).  Templates (...) for the largest K.\n\n' +
+                '\n'.join(pmd) + '\n')
+    print(f'wrote {out}/scores.csv, summary.csv, by_template.csv, by_template.md, paper_improvement.md / .csv')
     nc = write_tables(out, rows, args.exec_base, args.top)
     print(f'wrote {out}/tables_by_template.md, ' + ('table1_exec_speedup.csv, table2_plan_exec_speedup.csv, '
           f'table3_score.csv: over the {nc} queries every member has an exec time for' if nc else
