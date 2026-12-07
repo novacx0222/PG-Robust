@@ -17,6 +17,7 @@ What NEW_EXP gets (OLD_EXP itself is never written):
                           query, hint and shape) keeps its result, and a new plan whose executed hint
                           already ran for that query reuses its times (run_unique.py)
   library.json            rebuilt from plans/*/hints.jsonl (OLD's planners and, later, the new ones)
+  workload.json           OLD's workload (m1m3.exp_workload: every later step must have it)
   FORK.md                 where each part comes from: the source, the time, what is linked or copied,
                           the counts at fork time (per planner and configuration: plans; envelopes;
                           results), and runs/results.jsonl's line count then: the lines after it are
@@ -97,6 +98,8 @@ def main():
         sys.exit('--to must lie outside --from')
 
     inv = inventory(old)
+    workload = bench.m1m3.exp_workload(old, write=False)
+    print(f'workload: {workload} (NEW/workload.json)')
     links = [f'envelopes/{m}' for m in inv['envelopes']] + [f'plans/{m}' for m in inv['plans']]
     copies = ['conf'] + (['runs'] if os.path.isdir(f'{old}/runs') else [])
     print(f'fork {old} -> {new}')
@@ -108,6 +111,7 @@ def main():
         print(json.dumps(inv, indent=1))
         return
 
+    bench.m1m3.exp_workload(new, workload)   # NEW/workload.json, first: NEW is empty
     os.makedirs(f'{new}/envelopes', exist_ok=True)
     os.makedirs(f'{new}/plans', exist_ok=True)
     for p in links:
@@ -123,6 +127,7 @@ def main():
                 "Written by exp_fork.py (PG-Robust-v2/src/tools/robdp/case_job).  Everything below *from the "
                 "source* is the source experiment's result as it was at fork time; the new planners and "
                 "configurations add their own parts next to it.\n\n"
+                f"Workload: **{workload}** (workload.json).\n\n"
                 "## Parts\n\n"
                 "| path | kind | content |\n|---|---|---|\n")
         for m, c in inv['envelopes'].items():

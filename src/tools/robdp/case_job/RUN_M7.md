@@ -115,3 +115,31 @@ COMMON=(--conf /home/ubuntu/experiments/plans-1128/conf/postgresql.paper.conf --
 - **Execution**: only new distinct (query, executed hint) pairs run, about 3 s each.
   `plan_run.py --status` gives the count before the run.
 - Run step 4 after step 3, not at the same time, so the planning times are not disturbed.
+
+## Another workload (kepler = Uniform, csv = Historical)
+
+No script changes, only `--workload`. Query names are the same in every workload (e.g. `22-0_testing_1`),
+so each workload needs its own experiment directory:
+
+- **Its own error profiles**: `--profiles DIR` must hold `DIR/<workload>/<q>-0/`, built from that
+  workload's training queries.
+- **A new directory, not a fork of a cardinality experiment.** The fork would reuse cardinality's exec times
+  for the same name and hint.
+- **The envelopes again**: `env_collect.py --pg m5`, then m0's and m7's plans.
+
+`EXP/workload.json` records the workload: env_collect.py or plan_collect.py writes it on the first run, and
+exp_fork.py copies it. Every step then checks it:
+- env_collect.py and plan_collect.py stop when `--workload` is another one.
+- plan_run.py takes the experiment's by default, and stops when `--workload` is another one.
+- A directory from before this file counts as cardinality.
+
+```bash
+W=kepler; NEW=/home/ubuntu/experiments/exp-m7-$W
+COMMON=(--conf /home/ubuntu/experiments/plans-1128/conf/postgresql.paper.conf --profiles /home/ubuntu/experiments/error-prof --workload $W)
+python3 env_collect.py --exp $NEW --pg m5 "${COMMON[@]}" --per 100
+python3 plan_collect.py --exp $NEW --pg m0 "${COMMON[@]}" --per 100 --plan_repeat 1
+python3 plan_collect.py --exp $NEW --pg m7 "${COMMON[@]}" --configs paper_all --per 100 --plan_repeat 1
+python3 plan_run.py --exp $NEW --per 100
+```
+
+csv has fewer test queries per template: the test queries whose SQL is also a training query are left out.

@@ -217,6 +217,7 @@ def main():
     args = ap.parse_args()
     args.configs = args.env_config
     modes = gen_plans.finish_args(args, args.exp)
+    m1m3.exp_workload(args.out_root, args.workload, write=not args.status)
     for m in modes:
         if m not in plan_hints.ENVELOPE_MODES:
             sys.exit(f'--pg {m}: envelope files need {"/".join(plan_hints.ENVELOPE_MODES)} binaries')

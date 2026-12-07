@@ -6,6 +6,9 @@ stock PostgreSQL with pg_hint_plan, each once.
         [--check_only] [--status]
     python3 plan_run.py --exp EXP --report [--csv FILE]
 
+--workload: default the experiment's (EXP/workload.json, written by plan_collect.py / env_collect.py);
+another one stops (the queries' SQL is read by name from --queries/<q>-0_<workload>/).
+
 Tasks: per template the first --per queries of the library (by number), every plan of a
 query that one of --members picked (default: all members), with all its members.  The run
 is run_unique.py's (see there): per task a hinted EXPLAIN until the plan comes out as
@@ -103,9 +106,13 @@ def main():
     ap.add_argument('--all_queries', action='store_true', help='--report: every result, not only the queries '
                     'that every member (--members, default all) has an exec time for')
     run_unique.add_run_args(ap)
-    ap.set_defaults(per=200, skip='29', templates=','.join(str(t) for t in range(1, 34)))
+    ap.set_defaults(per=200, skip='29', templates=','.join(str(t) for t in range(1, 34)), workload=None)
     args = ap.parse_args()
     args.exp = os.path.abspath(os.path.expanduser(args.exp))
+    # the SQL comes from --queries/<q>-0_<workload>/ by query name: the experiment's workload (EXP/workload.json),
+    # which --workload, if given, must be
+    args.workload = m1m3.exp_workload(args.exp, args.workload, write=False) or 'cardinality'
+    print(f'workload: {args.workload}')
     args.out = os.path.abspath(os.path.expanduser(args.out or f'{args.exp}/runs'))
     m1m3.INSTALL['m0'] = args.exec_bin
     args.repair_k = [float(x) for x in args.repair_k.split(',') if x]

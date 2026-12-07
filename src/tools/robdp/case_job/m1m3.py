@@ -120,6 +120,36 @@ def norm(sql):
     return ' '.join(sql.split())
 
 
+# EXP/workload.json: the workload of an experiment directory's queries (cardinality, kepler, csv).  Query
+# names do not say it (22-0_testing_1 is in every workload), so a step with another --workload would plan /
+# run other SQL under the same names, and plan_run.py would reuse another workload's times: every step checks.
+WORKLOAD_FILE = 'workload.json'
+# what an experiment directory holds once a step ran in it (before workload.json: all CARVER, cardinality)
+EXP_PARTS = ('library.json', 'plans', 'envelopes', 'runs')
+
+
+def exp_workload(exp, workload=None, write=True):
+    """the workload of the experiment directory exp: EXP/workload.json's, else (a directory from before that
+    file) cardinality, else (a new one) workload.  workload (the step's --workload; None: not given) must be it,
+    else exit.  write: save it when the file is missing (not for a new directory without workload)."""
+    p = os.path.join(exp, WORKLOAD_FILE)
+    if os.path.exists(p):
+        have, src = json.load(open(p))['workload'], p
+    elif any(os.path.exists(os.path.join(exp, x)) for x in EXP_PARTS):
+        have, src = 'cardinality', f'{exp} (from before {WORKLOAD_FILE}: cardinality)'
+    else:
+        have, src = workload, None
+    if workload is not None and have != workload:
+        sys.exit(f'--workload {workload}, but the experiment {exp} is {have} ({src}): use another --exp for '
+                 f'{workload} (its query names are the same, its SQL and profiles are not)')
+    if write and have is not None and not os.path.exists(p):
+        os.makedirs(exp, exist_ok=True)
+        with open(p, 'w') as f:
+            json.dump(dict(workload=have, written=time.strftime('%Y-%m-%d %H:%M:%S')), f)
+            f.write('\n')
+    return have
+
+
 def select_queries(qdir, w, t, per, released=None):
     d = f'{qdir}/{t}_{w}/raw_data'
     test = json.load(open(f'{d}/{t}_testing.json'))

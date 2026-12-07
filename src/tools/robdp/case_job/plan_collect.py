@@ -45,6 +45,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench  # noqa: E402
 import env_collect  # noqa: E402
 import gen_plans  # noqa: E402
+import m1m3  # noqa: E402
 import plan_hints  # noqa: E402
 
 
@@ -165,6 +166,7 @@ def main():
     plan_hints.add_score_args(ap)
     args = ap.parse_args()
     modes = gen_plans.finish_args(args, args.exp)
+    m1m3.exp_workload(args.out_root, args.workload, write=not args.status)
     skip = set(args.skip.split(',')) - {''}
     temps = [f'{q}-0' for q in args.templates.split(',') if q and q not in skip]
     plan_hints.check_profiles(args, modes, temps)
