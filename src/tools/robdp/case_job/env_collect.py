@@ -56,9 +56,10 @@ def md5_file(path):
 
 # Modes that plan with another mode's envelope files: m6 = m5 + robust_keep_features, which acts only in the
 # main pass's selection; the envelope rounds select nothing, so m5's rounds and files are m6's too (m6 with
-# the switch on plans as m5 bit for bit).  env_collect.py does not run these modes; plan_collect.py checks
+# the switch on plans as m5 bit for bit); m7 = m6 + robust_tie_break = original, the same (ties are the
+# selection's).  env_collect.py does not run these modes; plan_collect.py checks
 # and loads the source mode's envelopes, its fingerprint (the m5 binary's md5 included) as it was saved.
-ENV_SOURCE = {'m6': 'm5'}
+ENV_SOURCE = {'m6': 'm5', 'm7': 'm5'}
 
 
 def fingerprint(args, mode):

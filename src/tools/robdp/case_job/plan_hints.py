@@ -236,7 +236,10 @@ def describe(plan):
 DESC = {'m0': 'stock PostgreSQL 16.2', 'm1': 'v20, the robust planner of the paper (PG-Robust robdp/m1)',
         'm3': 'the m2 rewrite at tag robdp-m3', 'm4': 'the m2 rewrite at tag robdp-m4: m3 with robust_ppi_anchor = point',
         'm5': 'the m2 rewrite at tag robdp-m5: m4 with the top-join scores, C* for a missing C*_p, envelope files',
-        'm6': 'm5 with robust_keep_features (on: m5; off: exactly add_path_limit + retain_path_limit paths, as v20)'}
+        'm6': 'm5 with robust_keep_features (on: m5; off: exactly add_path_limit + retain_path_limit paths, as v20)',
+        'm7': 'm6 with robust_tie_break = original (tag robdp-m7): ties as v20 but reproducible (an objective\'s by '
+              'a seeded random key, ProbNoPenalty\'s and the diversifications\' by the candidate order, Similarity '
+              'from the least E[Cost])'}
 
 
 def outdir(args, mode):
@@ -425,7 +428,7 @@ def save_plan(d, t, name, tag, p):
 # retain strategies (those, or diversifiers 7 and 16) that do not compare to the envelope
 NO_ENVELOPE = {2, 3, 4, 5, 8, 17, 18}
 NO_ENVELOPE_RETAIN = NO_ENVELOPE | {7, 16}
-ENVELOPE_MODES = ('m5', 'm6')   # binaries with robust_envelope_load_file
+ENVELOPE_MODES = ('m5', 'm6', 'm7')   # binaries with robust_envelope_load_file
 
 
 def tag_needs_envelope(mode, tag):

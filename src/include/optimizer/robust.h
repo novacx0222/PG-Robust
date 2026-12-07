@@ -42,7 +42,7 @@ extern PGDLLIMPORT bool robust_gather_all;
 extern PGDLLIMPORT bool robust_select;
 extern PGDLLIMPORT bool robust_dominance;
 extern PGDLLIMPORT bool robust_keep_features;
-extern PGDLLIMPORT bool robust_tie_random;
+extern PGDLLIMPORT int robust_tie_break;
 extern PGDLLIMPORT int robust_tie_seed;
 extern PGDLLIMPORT int robust_join_pairing;
 extern PGDLLIMPORT int robust_ppi_anchor;
@@ -61,6 +61,14 @@ extern PGDLLIMPORT double robust_quantile_alpha;
 #else
 #define DEFAULT_ROBUST_CHECK_COSTS false
 #endif
+
+/* robust_tie_break (see optimizer/util/robustselect.c, cmp_rest) */
+typedef enum RobustTieBreak
+{
+	ROBUST_TIE_COST,			/* expected, then point cost (m6) */
+	ROBUST_TIE_RANDOM,			/* a random key everywhere */
+	ROBUST_TIE_ORIGINAL,		/* v20 (the paper's code), no Path pointers */
+} RobustTieBreak;
 
 /* robust_join_pairing (see optimizer/robustselect.h) */
 typedef enum RobustPairing

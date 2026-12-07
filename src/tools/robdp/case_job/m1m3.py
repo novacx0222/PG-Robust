@@ -53,7 +53,8 @@ ROOT = os.environ.get('ROBDP_HOME', os.path.expanduser('~/RobDP'))
 
 def default_bin(mode):
     """<ROOT>/install/<mode>/bin, else the local build names of m1 / m3"""
-    legacy = {'m1': 'p0-release', 'm3': 'v2-release', 'm4': 'v2-release', 'm5': 'v2-release', 'm6': 'v2-release'}
+    legacy = {'m1': 'p0-release', 'm3': 'v2-release', 'm4': 'v2-release', 'm5': 'v2-release', 'm6': 'v2-release',
+              'm7': 'v2-release'}
     for name in (mode, legacy.get(mode)):
         if name and os.path.isdir(f'{ROOT}/install/{name}/bin'):
             return f'{ROOT}/install/{name}/bin'
@@ -64,9 +65,11 @@ INSTALL = {}   # mode -> bin directory, from --m0_bin / --m1_bin / --m3_bin / --
 # m0: stock PostgreSQL; m1: v20 (p0); m3: m2 at tag robdp-m3; m4: robdp-m4, m3 with
 # robust_ppi_anchor = point as its default; m5: robdp-m5, m4 with the top-join scores, C* for a missing C*_p
 # and the envelope files (robust_envelope_save_file / _load_file); m6: m5 with the GUC robust_keep_features (on:
-# m5 bit for bit; off: a complete selection keeps exactly add_path_limit + retain_path_limit paths, as v20).
-# m3 ... m6 take the same settings.
-MODES = ('m0', 'm1', 'm3', 'm4', 'm5', 'm6')
+# m5 bit for bit; off: a complete selection keeps exactly add_path_limit + retain_path_limit paths, as v20);
+# m7: robdp-m7, m6 with robust_tie_break = original (MODE_GUCS: ties as v20 but reproducible, no Path
+# pointers; robust_tie_break = cost, the binary's default, is m6 bit for bit).  m3 ... m7 take the same settings.
+MODES = ('m0', 'm1', 'm3', 'm4', 'm5', 'm6', 'm7')
+MODE_GUCS = {'m7': {'robust_tie_break': 'original'}}   # mode -> {GUC: value} for every robust configuration
 TEMPLATES = ','.join(str(t) for t in range(1, 34) if t != 29)   # 29: its released sample-50.csv is another script's
 LOCAL16 = '1,2,3,4,5,11,12,13,14,21,22,23,27,28,32,33'   # the templates of the laptop's 14-table imdb
 # name: (main objective, retain strategy, retain_path_limit, add_path_limit), as case_job/ep8.py
@@ -93,7 +96,7 @@ GRID = ','.join(f"{'' if k == 1 else k}{n}" for k in (1, 4, 8) for n in GRID_OBJ
 PAPER_MAIN = {'ec': 3, 'ep': 1, 'eps': 11, 'qp': 12, 'rc': 6}
 PAPER_DV = {'ec': 3, 'ep': 1, 'eps': 11, 'qp': 12, 'rc': 6, 'sim': 13, 'ecj': 16, 'mix': 14, 'rand': 7,
             'qs': 18, 'es': 5}
-TAG_GUCS = {}   # tag -> {GUC: value} beyond CONFIGS' four (robust modes m3 ... m6 only)
+TAG_GUCS = {}   # tag -> {GUC: value} beyond CONFIGS' four (robust modes m3 ... m7 only)
 for _m, _o in PAPER_MAIN.items():
     CONFIGS.setdefault(_m, (_o, 0, 0, 1))
     CONFIGS[f'{_m}_off'] = (_o, 0, 0, 1)
@@ -106,6 +109,11 @@ for _m, _o in PAPER_MAIN.items():
 PAPER = ','.join([t for _m in PAPER_MAIN for t in
                   ([_m] if _m in ('eps', 'qp') else []) + [f'{_m}_off'] +
                   [f'{_m}_8{_d}{x}' for _d in PAPER_DV for x in ('', '_off')]])
+# --configs paper_all: PAPER with ec, ep and rc without diversification and the switch on too (120 tags), for a
+# mode whose own baselines those are (m7: its ties are not m5's)
+PAPER_ALL = ','.join([t for _m in PAPER_MAIN for t in
+                      [_m, f'{_m}_off'] + [f'{_m}_8{_d}{x}' for _d in PAPER_DV for x in ('', '_off')]])
+CONFIG_SETS = {'grid': GRID, 'paper': PAPER, 'paper_all': PAPER_ALL}
 
 
 def norm(sql):
@@ -141,6 +149,7 @@ def robust_sets(mode, prof, cfg, args):
     else:
         kv.update(robust_search='on', robust_select='on', robust_final_path_limit='1',
                   robust_dominance='off', robust_penalty_tau='0.2', robust_envelope='on')
+    kv.update(MODE_GUCS.get(mode, {}))
     if cfg in TAG_GUCS:
         if mode == 'm1':
             sys.exit(f'configuration {cfg} needs m6 or later (its GUCs {TAG_GUCS[cfg]}), not m1')

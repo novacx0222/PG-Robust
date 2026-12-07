@@ -437,6 +437,13 @@ static const struct config_enum_entry robust_join_pairing_options[] = {
 	{NULL, 0, false}
 };
 
+static const struct config_enum_entry robust_tie_break_options[] = {
+	{"cost", ROBUST_TIE_COST, false},
+	{"random", ROBUST_TIE_RANDOM, false},
+	{"original", ROBUST_TIE_ORIGINAL, false},
+	{NULL, 0, false}
+};
+
 static const struct config_enum_entry robust_ppi_anchor_options[] = {
 	{"pg", ROBUST_PPI_PG, false},
 	{"join", ROBUST_PPI_JOIN, false},
@@ -1176,17 +1183,6 @@ struct config_bool ConfigureNamesBool[] =
 		},
 		&robust_keep_features,
 		true,
-		NULL, NULL, NULL
-	},
-	{
-		{"robust_tie_random", PGC_USERSET, DEVELOPER_OPTIONS,
-			gettext_noop("Breaks RobDP's ties in an objective or diversification order at random (by "
-						 "robust_tie_seed) instead of by expected and point cost."),
-			gettext_noop("An experiment: v20 broke ties by the Path pointers, an arbitrary order."),
-			GUC_NOT_IN_SAMPLE | GUC_EXPLAIN
-		},
-		&robust_tie_random,
-		false,
 		NULL, NULL, NULL
 	},
 	{
@@ -3740,7 +3736,7 @@ struct config_int ConfigureNamesInt[] =
 	},
 	{
 		{"robust_tie_seed", PGC_USERSET, DEVELOPER_OPTIONS,
-			gettext_noop("Sets the seed of robust_tie_random's order."),
+			gettext_noop("Sets the seed of robust_tie_break's random keys."),
 			NULL,
 			GUC_NOT_IN_SAMPLE | GUC_EXPLAIN
 		},
@@ -5267,6 +5263,21 @@ struct config_enum ConfigureNamesEnum[] =
 		},
 		&robust_join_pairing,
 		ROBUST_PAIRING_NATIVE, robust_join_pairing_options,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"robust_tie_break", PGC_USERSET, DEVELOPER_OPTIONS,
+			gettext_noop("Selects how RobDP breaks ties of an objective or diversification order."),
+			gettext_noop("cost: by expected, then point cost; random: by a random key (robust_tie_seed); "
+						 "original: as the original (v20, the paper's code) but reproducible: an "
+						 "objective's selection (main, retain, final plan, cheapest path) by a random "
+						 "key, ProbNoPenalty and the diversification functions by the candidate order "
+						 "(point cost), Similarity starting from the least E[Cost] (the paper)."),
+			GUC_NOT_IN_SAMPLE | GUC_EXPLAIN
+		},
+		&robust_tie_break,
+		ROBUST_TIE_COST, robust_tie_break_options,
 		NULL, NULL, NULL
 	},
 

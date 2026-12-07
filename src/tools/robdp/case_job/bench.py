@@ -290,6 +290,7 @@ def add_common_args(ap, out=True):
     ap.add_argument('--m4_gucs', default='', help='a=b,... for m4 only')
     ap.add_argument('--m5_gucs', default='', help='a=b,... for m5 only')
     ap.add_argument('--m6_gucs', default='', help='a=b,... for m6 only')
+    ap.add_argument('--m7_gucs', default='', help='a=b,... for m7 only (after m1m3.MODE_GUCS)')
 
 
 def main():

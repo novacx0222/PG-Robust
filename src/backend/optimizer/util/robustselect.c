@@ -94,7 +94,7 @@ typedef struct Cand
 								 * picks in (-1: not reached) */
 	double		mean_startup;
 	double		mean_total;
-	double		tie;			/* robust_tie_random's key, else 0 */
+	double		tie;			/* robust_tie_break's random key, else 0 */
 	KeptBy		by;
 } Cand;
 
@@ -895,23 +895,63 @@ precheck_done(RelOptInfo *rel, bool partial)
  * Orders: by the key, then the expected total cost, then as PostgreSQL's
  * compare_path_costs (total, then startup cost), then the position.  So
  * set_cheapest, which keeps the first of equals, takes the first path kept.
- * With robust_tie_random, by the key, then a random key per candidate (a
- * hash of robust_tie_seed, the relation and the position: the same in every
- * run), as v20's ties by Path pointer but reproducible.
+ * robust_tie_break (tie_rule, set by the caller of a sort) can make the
+ * rest: a random key per candidate (a hash of robust_tie_seed, the relation
+ * and the position: the same in every run), then the position (TIE_RANDOM);
+ * or the position alone (TIE_POS: the pathlist is sorted by point total
+ * cost, so the cheapest first).  v20 broke an objective's ties by the Path
+ * pointers, arbitrary and different from run to run, and its
+ * diversification functions' and coverage's by the candidate order.
  */
+#define TIE_COST	0
+#define TIE_RANDOM	1
+#define TIE_POS		2
+
+static int	tie_rule = TIE_COST;
+
+/* The tie rule of an objective's selection (main, retain, final plan) */
+static int
+tie_rule_objective(int id)
+{
+	switch (robust_tie_break)
+	{
+		case ROBUST_TIE_RANDOM:
+			return TIE_RANDOM;
+		case ROBUST_TIE_ORIGINAL:
+			/* v20's coverage (its 6) took the first candidate */
+			return id == OBJ_PENALTY_COUNT ? TIE_POS : TIE_RANDOM;
+		default:
+			return TIE_COST;
+	}
+}
+
+/* The tie rule of the diversification functions (and of Mix's objectives) */
+static int
+tie_rule_diversify(void)
+{
+	switch (robust_tie_break)
+	{
+		case ROBUST_TIE_RANDOM:
+			return TIE_RANDOM;
+		case ROBUST_TIE_ORIGINAL:
+			return TIE_POS;
+		default:
+			return TIE_COST;
+	}
+}
 static int
 cmp_key(double a, double b)
 {
 	return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/* robust_tie_random's key of candidate 'pos' of a relation's list, in [0, 1) */
+/* The random key of candidate 'pos' of a relation's list, in [0, 1) */
 static double
 tie_key(RelOptInfo *rel, bool partial, int pos)
 {
 	uint64		h;
 
-	if (!robust_tie_random)
+	if (robust_tie_break == ROBUST_TIE_COST)
 		return 0.0;
 	h = ((uint64) (uint32) robust_tie_seed << 32) ^ bms_hash_value(rel->relids);
 	h ^= ((uint64) pos << 1 | (partial ? 1 : 0)) * UINT64CONST(0x9E3779B97F4A7C15);
@@ -929,12 +969,10 @@ cmp_rest(const Cand *x, const Cand *y)
 {
 	int			c;
 
-	if (robust_tie_random)
-	{
-		if ((c = cmp_key(x->tie, y->tie)) != 0)
-			return c;
+	if (tie_rule == TIE_RANDOM && (c = cmp_key(x->tie, y->tie)) != 0)
+		return c;
+	if (tie_rule != TIE_COST)
 		return cmp_key(x->pos, y->pos);
-	}
 	if ((c = cmp_key(x->mean_total, y->mean_total)) != 0)
 		return c;
 	if ((c = cmp_key(x->path->total_cost, y->path->total_cost)) != 0)
@@ -1213,9 +1251,11 @@ dv_similarity_setup(Dv *dv, const double *envelope)
 		dv->eligible[i] = below;
 		any |= below;
 		dv->min_dist[i] = DBL_MAX;
-		key[i] = 0.0;
+		/* the paper: start from the least E[Cost] (cmp_rest's first key) */
+		key[i] = robust_tie_break == ROBUST_TIE_RANDOM ? 0.0 :
+			dv->rest[i]->mean_total;
 	}
-	sort_by_key(dv->rest, dv->n, key, order);	/* the cmp_rest order */
+	sort_by_key(dv->rest, dv->n, key, order);
 	for (int j = 0; j < dv->n; j++)
 		dv->rank[order[j]] = j;
 	if (!any && dv->n > 0)
@@ -1337,6 +1377,7 @@ diversify(int id, RelOptInfo *rel, bool partial, Cand **rest, int n, int k,
 	Dv		   *dv = palloc(sizeof(Dv) * nmembers);
 	int			picked = 0;
 
+	tie_rule = tie_rule_diversify();
 	for (int i = 0; i < n; i++)
 	{
 		if (id != DV_RANDOM)
@@ -1428,7 +1469,7 @@ dump_keep(PlannerInfo *root, RelOptInfo *rel, bool partial, int limit,
 	robust_dump_int(&d, "strategy", retain_strategy_id);
 	robust_dump_bool(&d, "envelope", had_envelope);
 	robust_dump_bool(&d, "features", robust_keep_features);
-	robust_dump_bool(&d, "tie_random", robust_tie_random);
+	robust_dump_int(&d, "tie_break", robust_tie_break);
 	robust_dump_int(&d, "filled", filled);
 	robust_dump_int(&d, "prechecked", prechecked);
 	dump_ids_scores(&d, "cands", c, n, true, false);
@@ -1579,6 +1620,7 @@ robust_select_paths(PlannerInfo *root, RelOptInfo *rel, bool partial,
 	}
 
 	/* The main objective's best */
+	tie_rule = tie_rule_objective(main_objective_id);
 	qsort(order, n, sizeof(Cand *), cmp_main);
 	for (int i = 0; i < n && i < limit; i++)
 		order[i]->by = KEPT_MAIN;
@@ -1596,6 +1638,7 @@ robust_select_paths(PlannerInfo *root, RelOptInfo *rel, bool partial,
 		}
 		if (is_objective(retain_strategy_id))
 		{
+			tie_rule = tie_rule_objective(retain_strategy_id);
 			qsort(rest, nrest, sizeof(Cand *), cmp_retain);
 			for (int i = 0; i < nrest && i < retain; i++)
 				rest[i]->by = KEPT_RETAIN;
@@ -1708,9 +1751,15 @@ robust_select_compare(Path *path1, Path *path2, CostSelector criterion)
 		c = cmp_key(r1->score, r2->score);
 	if (c != 0)
 		return c;
-	if (robust_tie_random)
-		return cmp_key(r1->tie, r2->tie);
-	return cmp_key(r1->mean_total, r2->mean_total);
+	switch (tie_rule_objective(main_objective_id))
+	{
+		case TIE_RANDOM:
+			return cmp_key(r1->tie, r2->tie);
+		case TIE_POS:
+			return 0;			/* as PostgreSQL: point total, startup cost */
+		default:
+			return cmp_key(r1->mean_total, r2->mean_total);
+	}
 }
 
 /* -------------------------------------------- above the join search */
@@ -1842,7 +1891,7 @@ typedef struct FinalCand
 	double		score;
 	double		mean_frac;
 	double		point_frac;
-	double		tie;			/* robust_tie_random's key, else 0 */
+	double		tie;			/* robust_tie_break's random key, else 0 */
 } FinalCand;
 
 static int
@@ -1854,11 +1903,16 @@ cmp_final(const void *a, const void *b)
 
 	if ((c = cmp_key(x->score, y->score)) != 0)
 		return c;
-	if (robust_tie_random)
+	switch (tie_rule_objective(main_objective_id))
 	{
-		if ((c = cmp_key(x->tie, y->tie)) != 0)
-			return c;
-		return cmp_key(x->pos, y->pos);
+		case TIE_RANDOM:
+			if ((c = cmp_key(x->tie, y->tie)) != 0)
+				return c;
+			return cmp_key(x->pos, y->pos);
+		case TIE_POS:
+			return cmp_key(x->pos, y->pos);
+		default:
+			break;
 	}
 	if ((c = cmp_key(x->mean_frac, y->mean_frac)) != 0)
 		return c;
