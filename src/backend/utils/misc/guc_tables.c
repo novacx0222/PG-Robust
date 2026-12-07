@@ -1179,6 +1179,17 @@ struct config_bool ConfigureNamesBool[] =
 		NULL, NULL, NULL
 	},
 	{
+		{"robust_tie_random", PGC_USERSET, DEVELOPER_OPTIONS,
+			gettext_noop("Breaks RobDP's ties in an objective or diversification order at random (by "
+						 "robust_tie_seed) instead of by expected and point cost."),
+			gettext_noop("An experiment: v20 broke ties by the Path pointers, an arbitrary order."),
+			GUC_NOT_IN_SAMPLE | GUC_EXPLAIN
+		},
+		&robust_tie_random,
+		false,
+		NULL, NULL, NULL
+	},
+	{
 		{"enable_async_append", PGC_USERSET, QUERY_TUNING_METHOD,
 			gettext_noop("Enables the planner's use of async append plans."),
 			NULL,
@@ -3725,6 +3736,16 @@ struct config_int ConfigureNamesInt[] =
 		},
 		&retain_path_limit,
 		1, 0, 1000000,
+		NULL, NULL, NULL
+	},
+	{
+		{"robust_tie_seed", PGC_USERSET, DEVELOPER_OPTIONS,
+			gettext_noop("Sets the seed of robust_tie_random's order."),
+			NULL,
+			GUC_NOT_IN_SAMPLE | GUC_EXPLAIN
+		},
+		&robust_tie_seed,
+		0, 0, INT_MAX,
 		NULL, NULL, NULL
 	},
 	{

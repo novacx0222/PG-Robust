@@ -154,6 +154,7 @@ typedef struct RobustPathCost
 								 * envelope */
 	double		mean_startup;	/* expected startup and total cost */
 	double		mean_total;
+	double		tie;			/* robust_tie_random's key, else 0 */
 	/* robust_select_save_top: 1 the complete, 2 the partial path kept first
 	 * at the top of the join search, 0 otherwise */
 	int			top_kind;

@@ -94,6 +94,7 @@ typedef struct Cand
 								 * picks in (-1: not reached) */
 	double		mean_startup;
 	double		mean_total;
+	double		tie;			/* robust_tie_random's key, else 0 */
 	KeptBy		by;
 } Cand;
 
@@ -894,6 +895,9 @@ precheck_done(RelOptInfo *rel, bool partial)
  * Orders: by the key, then the expected total cost, then as PostgreSQL's
  * compare_path_costs (total, then startup cost), then the position.  So
  * set_cheapest, which keeps the first of equals, takes the first path kept.
+ * With robust_tie_random, by the key, then a random key per candidate (a
+ * hash of robust_tie_seed, the relation and the position: the same in every
+ * run), as v20's ties by Path pointer but reproducible.
  */
 static int
 cmp_key(double a, double b)
@@ -901,11 +905,36 @@ cmp_key(double a, double b)
 	return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/* robust_tie_random's key of candidate 'pos' of a relation's list, in [0, 1) */
+static double
+tie_key(RelOptInfo *rel, bool partial, int pos)
+{
+	uint64		h;
+
+	if (!robust_tie_random)
+		return 0.0;
+	h = ((uint64) (uint32) robust_tie_seed << 32) ^ bms_hash_value(rel->relids);
+	h ^= ((uint64) pos << 1 | (partial ? 1 : 0)) * UINT64CONST(0x9E3779B97F4A7C15);
+	/* splitmix64's finalizer */
+	h ^= h >> 30;
+	h *= UINT64CONST(0xBF58476D1CE4E5B9);
+	h ^= h >> 27;
+	h *= UINT64CONST(0x94D049BB133111EB);
+	h ^= h >> 31;
+	return (double) (h >> 11) * (1.0 / 9007199254740992.0);
+}
+
 static int
 cmp_rest(const Cand *x, const Cand *y)
 {
 	int			c;
 
+	if (robust_tie_random)
+	{
+		if ((c = cmp_key(x->tie, y->tie)) != 0)
+			return c;
+		return cmp_key(x->pos, y->pos);
+	}
 	if ((c = cmp_key(x->mean_total, y->mean_total)) != 0)
 		return c;
 	if ((c = cmp_key(x->path->total_cost, y->path->total_cost)) != 0)
@@ -1399,6 +1428,7 @@ dump_keep(PlannerInfo *root, RelOptInfo *rel, bool partial, int limit,
 	robust_dump_int(&d, "strategy", retain_strategy_id);
 	robust_dump_bool(&d, "envelope", had_envelope);
 	robust_dump_bool(&d, "features", robust_keep_features);
+	robust_dump_bool(&d, "tie_random", robust_tie_random);
 	robust_dump_int(&d, "filled", filled);
 	robust_dump_int(&d, "prechecked", prechecked);
 	dump_ids_scores(&d, "cands", c, n, true, false);
@@ -1543,6 +1573,7 @@ robust_select_paths(PlannerInfo *root, RelOptInfo *rel, bool partial,
 			objective(retain_strategy_id, path, envelope) : 0.0;
 		c[i].mean_startup = vec_mean(rc ? rc->startup : NULL, path->startup_cost);
 		c[i].mean_total = vec_mean(rc ? rc->total : NULL, path->total_cost);
+		c[i].tie = tie_key(rel, partial, i);
 		c[i].by = KEPT_NOT;
 		order[i] = &c[i];
 	}
@@ -1635,6 +1666,7 @@ robust_select_paths(PlannerInfo *root, RelOptInfo *rel, bool partial,
 			rc->score = k->main;
 			rc->mean_startup = k->mean_startup;
 			rc->mean_total = k->mean_total;
+			rc->tie = k->tie;
 		}
 		if (k->by == KEPT_NOT)
 			continue;
@@ -1676,6 +1708,8 @@ robust_select_compare(Path *path1, Path *path2, CostSelector criterion)
 		c = cmp_key(r1->score, r2->score);
 	if (c != 0)
 		return c;
+	if (robust_tie_random)
+		return cmp_key(r1->tie, r2->tie);
 	return cmp_key(r1->mean_total, r2->mean_total);
 }
 
@@ -1808,6 +1842,7 @@ typedef struct FinalCand
 	double		score;
 	double		mean_frac;
 	double		point_frac;
+	double		tie;			/* robust_tie_random's key, else 0 */
 } FinalCand;
 
 static int
@@ -1819,6 +1854,12 @@ cmp_final(const void *a, const void *b)
 
 	if ((c = cmp_key(x->score, y->score)) != 0)
 		return c;
+	if (robust_tie_random)
+	{
+		if ((c = cmp_key(x->tie, y->tie)) != 0)
+			return c;
+		return cmp_key(x->pos, y->pos);
+	}
 	if ((c = cmp_key(x->mean_frac, y->mean_frac)) != 0)
 		return c;
 	if ((c = cmp_key(x->point_frac, y->point_frac)) != 0)
@@ -1908,6 +1949,7 @@ robust_select_final(RelOptInfo *rel, double tuple_fraction, Path *pg)
 			aggregate(objective_agg(main_objective_id), x, N);
 		k->mean_frac = fsum / N;
 		k->point_frac = fractional_point(path, tuple_fraction);
+		k->tie = tie_key(rel, false, k->pos);
 	}
 
 	if (vectors)
