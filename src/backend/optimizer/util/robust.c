@@ -28,6 +28,7 @@ char	   *score_filename = NULL;
 char	   *robust_envelope_save_file = NULL;
 char	   *robust_envelope_load_file = NULL;
 bool		robust_debug_dump = false;
+bool		robust_dump_qlets = false;
 bool		robust_search = true;
 bool		robust_envelope = true;
 bool		robust_select_dedup = true;

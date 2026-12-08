@@ -30,6 +30,7 @@ extern PGDLLIMPORT char *score_filename;
 extern PGDLLIMPORT char *robust_envelope_save_file;
 extern PGDLLIMPORT char *robust_envelope_load_file;
 extern PGDLLIMPORT bool robust_debug_dump;
+extern PGDLLIMPORT bool robust_dump_qlets;
 extern PGDLLIMPORT bool robust_search;
 extern PGDLLIMPORT bool robust_envelope;
 extern PGDLLIMPORT bool robust_select_dedup;

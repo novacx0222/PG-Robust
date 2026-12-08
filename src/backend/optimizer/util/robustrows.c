@@ -41,6 +41,7 @@
 #include "access/stratnum.h"
 #include "catalog/pg_type.h"
 #include "nodes/makefuncs.h"
+#include "nodes/plannodes.h"
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
@@ -48,9 +49,11 @@
 #include "optimizer/robustcost.h"
 #include "optimizer/robustprofile.h"
 #include "optimizer/robustrows.h"
+#include "utils/builtins.h"
 #include "utils/json.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/ruleutils.h"
 #include "utils/selfuncs.h"
 
 /* The row-count vector of a relation: rel->robust_rows, or rel->rows */
@@ -248,6 +251,91 @@ make_querylet(PlannerInfo *root, const char *key, const char *fallback,
 }
 
 /*
+ * The "qlet" event (robust_dump_qlets): a querylet's kind ("base" or
+ * "pair"), profile key and fallback, PostgreSQL's estimate of its
+ * selectivity, its relations and its clauses as SQL text, logged whether or
+ * not the querylet has a profile.  For building error profiles
+ * (src/tools/robdp/case_job/dsb_ep.py): the clauses are deparsed with every
+ * column qualified by the relation's "name", so that
+ *
+ *		SELECT count(*) FROM <table> AS <name>, ... WHERE <clauses>
+ *
+ * counts the querylet's true rows.  A querylet is logged each time it is
+ * looked up; the reader removes duplicates.
+ */
+static void
+dump_qlet(PlannerInfo *root, const char *kind, const char *key,
+		  const char *fallback, double sel_est, Relids rels, List *clauses)
+{
+	PlannedStmt *pstmt = makeNode(PlannedStmt);
+	List	   *names;
+	List	   *dpcontext;
+	StringInfoData buf;
+	RobustDump	d;
+	int			r = -1;
+	ListCell   *lc;
+
+	pstmt->rtable = root->parse->rtable;
+	names = select_rtable_names_for_explain(pstmt->rtable, NULL);
+	dpcontext = deparse_context_for_plan_tree(pstmt, names);
+
+	robust_dump_begin(&d, "qlet");
+	robust_dump_int(&d, "level", root->query_level);
+	robust_dump_str(&d, "kind", kind);
+	robust_dump_str(&d, "key", key);
+	robust_dump_str(&d, "fallback", fallback);
+	robust_dump_double(&d, "sel_est", sel_est);
+
+	initStringInfo(&buf);
+	appendStringInfoChar(&buf, '[');
+	while ((r = bms_next_member(rels, r)) >= 0)
+	{
+		RangeTblEntry *rte = root->simple_rte_array[r];
+		RelOptInfo *rel = root->simple_rel_array[r];
+		const char *name = list_nth(names, r - 1);
+
+		if (buf.len > 1)
+			appendStringInfoChar(&buf, ',');
+		appendStringInfo(&buf, "{\"relid\":%d,\"name\":", r);
+		escape_json(&buf, name ? name : "");
+		appendStringInfoString(&buf, ",\"alias\":");
+		escape_json(&buf, rte->eref->aliasname);
+		appendStringInfoString(&buf, ",\"table\":");
+		if (rte->rtekind == RTE_RELATION)
+			escape_json(&buf,
+						quote_qualified_identifier(get_namespace_name(get_rel_namespace(rte->relid)),
+												   get_rel_name(rte->relid)));
+		else
+			appendStringInfoString(&buf, "null");
+		appendStringInfoString(&buf, ",\"tuples\":");
+		robust_json_number(&buf, rel ? rel->tuples : -1.0);
+		appendStringInfoChar(&buf, '}');
+	}
+	appendStringInfoChar(&buf, ']');
+	robust_dump_raw(&d, "rels", buf.data);
+
+	resetStringInfo(&buf);
+	appendStringInfoChar(&buf, '[');
+	foreach(lc, clauses)
+	{
+		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
+
+		if (foreach_current_index(lc) > 0)
+			appendStringInfoChar(&buf, ',');
+		escape_json(&buf, deparse_expression((Node *) rinfo->clause,
+											 dpcontext, true, false));
+	}
+	appendStringInfoChar(&buf, ']');
+	robust_dump_raw(&d, "clauses", buf.data);
+	pfree(buf.data);
+	robust_dump_end(&d);
+}
+
+/* Is the "qlet" event on for this query level?  Not in the envelope pass. */
+#define dumping_qlets(root) \
+	(robust_dump_qlets && (root)->robust_pass != ROBUST_PASS_ENVELOPE)
+
+/*
  * robust_base_querylet
  *		The querylet of the restriction clauses of base relation rel, whose
  *		selectivity PostgreSQL estimates as sel_est; NULL if it has no
@@ -266,6 +354,9 @@ robust_base_querylet(PlannerInfo *root, RelOptInfo *rel, double sel_est)
 	r = robust_instance_relid(root, rel->relid);
 	alias = root->simple_rte_array[r]->eref->aliasname;
 	inst = robust_rel_name(root, r);
+	if (dumping_qlets(root))
+		dump_qlet(root, "base", alias, std_alias(alias), sel_est,
+				  bms_make_singleton(rel->relid), rel->baserestrictinfo);
 	q = make_querylet(root, alias, std_alias(alias), inst, sel_est);
 	pfree(inst);
 	if (q != NULL)
@@ -939,6 +1030,10 @@ robust_join_querylets_at(PlannerInfo *root, List *clauses, Relids joinrelids)
 
 		dummy_inner_sjinfo(&sjinfo, g->arels, g->brels);
 		sel = clauselist_selectivity(root, g->clauses, 0, JOIN_INNER, &sjinfo);
+		if (dumping_qlets(root))
+			dump_qlet(root, "pair", pair_name(a, b),
+					  (sa && sb) ? pair_name(sa, sb) : NULL, sel,
+					  bms_union(g->arels, g->brels), g->clauses);
 
 		q = make_querylet(root, pair_name(a, b),
 						  (sa && sb) ? pair_name(sa, sb) : NULL,

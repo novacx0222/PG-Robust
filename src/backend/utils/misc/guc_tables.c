@@ -1050,6 +1050,17 @@ struct config_bool ConfigureNamesBool[] =
 		NULL, NULL, NULL
 	},
 	{
+		{"robust_dump_qlets", PGC_SUSET, DEVELOPER_OPTIONS,
+			gettext_noop("Logs every RobDP querylet's clauses and estimate as \"ROBDP\" \"qlet\" lines."),
+			gettext_noop("For building error profiles (src/tools/robdp/case_job/dsb_ep.py); "
+						 "a querylet is logged whether or not it has a profile."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&robust_dump_qlets,
+		false,
+		NULL, NULL, NULL
+	},
+	{
 		{"robust_search", PGC_USERSET, DEVELOPER_OPTIONS,
 			gettext_noop("Runs RobDP's join search: dominance over the error scenarios."),
 			gettext_noop("When off (and with enable_rows_dist on), paths get their "
