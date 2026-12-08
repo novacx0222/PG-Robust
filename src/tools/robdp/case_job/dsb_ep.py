@@ -57,7 +57,8 @@ def psql(args, sql, timeout=None):
     """Run sql in one psql session; (stdout, stderr, returncode)."""
     cmd = [args.psql, '-X', '-q', '-At', '-v', 'ON_ERROR_STOP=1', '-h', args.host, '-p', str(args.port),
            '-U', args.user, '-d', args.db]
-    p = subprocess.run(cmd, input=sql, capture_output=True, text=True, timeout=timeout)
+    env = dict(os.environ, PGAPPNAME='dsb_ep')
+    p = subprocess.run(cmd, input=sql, capture_output=True, text=True, timeout=timeout, env=env)
     return p.stdout, p.stderr, p.returncode
 
 
@@ -140,7 +141,8 @@ def cmd_dump(args):
         res, t0 = {}, time.time()
         for name, sql in train.items():
             res[name] = dump_query(args, sql)
-        json.dump({'pg_stats_md5': fp, 'queries': res}, open(p, 'w'), indent=1)
+        json.dump({'pg_stats_md5': fp, 'queries': res}, open(p + '.tmp', 'w'), indent=1)
+        os.replace(p + '.tmp', p)       # a template is kept only when complete
         n = sum(len(v) for v in res.values())
         print(f'{t}: {len(res)} queries, {n} querylets, {time.time() - t0:.1f}s')
 
@@ -230,9 +232,11 @@ def load_counts(args):
     p = counts_path(args)
     if os.path.exists(p):
         for line in open(p):
-            if line.strip():
+            try:
                 r = json.loads(line)
-                c[r['id']] = r
+            except ValueError:
+                continue                # empty, or cut short by a crash
+            c[r['id']] = r              # the last record of an SQL wins
     return c
 
 
@@ -266,8 +270,11 @@ SET statement_timeout = '{to}s';
 def cmd_count(args):
     todo = all_sqls(args)
     done = load_counts(args)
-    work = [(i, t, k, s) for i, (t, k, s) in todo.items()
-            if i not in done or (args.retry_timeouts and done[i].get('timeout'))]
+    def finished(r):
+        return r is not None and ('count' in r or (r.get('timeout') and not args.retry_timeouts))
+
+    # an SQL that failed (an error, or cancelled by Ctrl-C) is counted again
+    work = [(i, t, k, s) for i, (t, k, s) in todo.items() if not finished(done.get(i))]
     print(f'{len(todo)} distinct count SQLs, {len(todo) - len(work)} counted before, {len(work)} to count'
           f' ({args.jobs} at a time, timeout {args.timeout}s)')
     os.makedirs(os.path.dirname(counts_path(args)), exist_ok=True)
@@ -275,12 +282,17 @@ def cmd_count(args):
     f = open(counts_path(args), 'a')
     t0 = time.time()
     n = [0]
+    stop = threading.Event()
 
     def one(item):
         i, t, k, s = item
+        if stop.is_set():
+            return None
         sets = COUNT_SETS.format(par=args.par, tfl=args.temp_file_limit, to=args.timeout)
         s0 = time.time()
         out, err, rc = psql(args, sets + s + ';\n')
+        if rc != 0 and stop.is_set():
+            return None                 # cancelled by Ctrl-C: not recorded
         r = {'id': i, 't': t, 'key': k, 'sql': s, 'sec': round(time.time() - s0, 3)}
         if rc == 0:
             r['count'] = int(out.strip().splitlines()[-1].split('.')[0])
@@ -296,8 +308,20 @@ def cmd_count(args):
             print(f'[{n[0]}/{len(work)} {time.time() - t0:.0f}s] {t} {k}: {tag} ({r["sec"]}s)', flush=True)
         return r
 
-    with cf.ThreadPoolExecutor(args.jobs) as ex:
-        res = list(ex.map(one, work))
+    ex = cf.ThreadPoolExecutor(args.jobs)
+    futs = [ex.submit(one, w) for w in work]
+    try:
+        res = [fu.result() for fu in futs]
+    except KeyboardInterrupt:
+        # Ctrl-C also reaches the running psql processes, which cancel their
+        # queries; wait for them, start no new one.
+        stop.set()
+        print('\ninterrupted: waiting for the running queries to be cancelled ...', flush=True)
+        ex.shutdown(wait=True, cancel_futures=True)
+        f.close()
+        sys.exit(f'stopped after {n[0]} of {len(work)}; rerun the same command to continue '
+                 '(finished counts are kept)')
+    ex.shutdown()
     f.close()
     bad = [r for r in res if 'count' not in r]
     print(f'done in {time.time() - t0:.0f}s; {len(bad)} without a count'
