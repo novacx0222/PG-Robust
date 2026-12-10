@@ -5,7 +5,8 @@ time and planner scores, in the paper's metrics.  (score_report.py / paper_table
 
 Reads EXP/plans/m0/hints.jsonl (tag pg) and EXP/plans/<mode>/hints.jsonl (the last line of every query):
 exec_ms from EXP/exec_native.jsonl (dsb_m7_exec.py: warm, median of the repeats) when it is there, else the
-one EXPLAIN ANALYZE of --analyze (cold after the restart: not for comparisons); plan_ms (median of --plan_repeat), and the score record
+one EXPLAIN ANALYZE of --analyze (cold after the restart: not for comparisons); with EXP/onepass.jsonl
+(dsb_op_exec.py) also the column OP (the one-pass planner: exec and planning time, no score); plan_ms (median of --plan_repeat), and the score record
 (score_filename): score (the final relation) and score_complete (the best complete path of the top join
 against C*: the paper's Table 1 score).  Queries: those with every member's exec_ms (and the first --per of
 each template).
@@ -58,6 +59,14 @@ def main():
     cfgs = args.configs.split(',')
     m0, mm = load(args.exp, 'm0'), load(args.exp, args.mode)
     members = [('PG', m0, 'pg')] + [(c, mm, c) for c in cfgs]
+    of = f'{args.exp}/onepass.jsonl'   # dsb_op_exec.py: the one-pass planner, column OP
+    if os.path.exists(of):
+        opx = {}
+        for line in open(of):
+            if line.strip():
+                r = json.loads(line)
+                opx[r['query']] = {'op': r.get('op')}
+        members.append(('OP', opx, 'op'))
     native = {}
     nf = f'{args.exp}/exec_native.jsonl'
     if os.path.exists(nf):
@@ -74,7 +83,7 @@ def main():
         x = src.get(q, {}).get(tag)
         if not isinstance(x, dict) or 'error' in x:
             return None
-        if field == 'exec_ms' and native:
+        if field == 'exec_ms' and native and tag != 'op':
             y = native.get(q, {}).get(tag)
             return y.get('exec_ms') if isinstance(y, dict) else None
         if field in ('score', 'score_complete'):

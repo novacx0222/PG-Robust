@@ -10,7 +10,8 @@ dsb_m7_exec.py (EXP/exec_native.jsonl: warm, median of 3).  Per experiment three
   <NAME> exec_ms      the mean exec_ms per template (PG = m0.pg, PostgreSQL's plan)
   <NAME> plan+exec_ms the mean plan_ms + exec_ms per template
 
-Columns: EC, EC+8EC, EP, EP+8EP (and PG in the time sheets).  Rows: the templates, then
+Columns: EC, EC+8EC, EP, EP+8EP (and PG in the time sheets; OP, the one-pass planner, when the experiment has
+EXP/onepass.jsonl from dsb_op_exec.py: no score, no diversification baseline, only the vs-PG block).  Rows: the templates, then
   AVG ALL     the mean of the template means (AVERAGE)
   GMEAN ALL   over all the queries: the geometric mean (E[penalty] scores: of x + 1, minus 1)
   TOTAL ALL   over all the queries: the sum
@@ -63,6 +64,13 @@ def load(exp, per):
             d[member] = dict(score=s.get('score_complete') if isinstance(s, dict) else None,
                              exec_ms=e.get('exec_ms'), plan_ms=x.get('plan_ms'))
         out[q] = d
+    if os.path.exists(f'{exp}/onepass.jsonl'):   # dsb_op_exec.py: the one-pass planner (time sheets only)
+        for line in open(f'{exp}/onepass.jsonl'):
+            if line.strip():
+                r = json.loads(line)
+                x = r.get('op') or {}
+                if r['query'] in out and 'exec_ms' in x:
+                    out[r['query']]['op'] = dict(score=None, exec_ms=x['exec_ms'], plan_ms=x.get('plan_ms'))
     by_t = collections.defaultdict(list)
     for q in out:
         by_t[q.split('_')[0]].append(q)
@@ -139,8 +147,11 @@ def sheets_for(name, data):
     temps = sorted({q.split('_')[0] for q in data})
     tmpl = lambda q: q.split('_')[0]  # noqa: E731
     members = [k for _, k, _, _ in COLS]
+    has_op = any('op' in v for v in data.values())
+    tcols = COLS + ([('OP', 'op', None, None)] if has_op else [])
+    tmembers = [k for _, k, _, _ in tcols]
     q_score = [q for q in data if all((data[q].get(k) or {}).get('score') is not None for k in members)]
-    q_time = [q for q in data if all((data[q].get(k) or {}).get('exec_ms') is not None for k in members + ['pg'])]
+    q_time = [q for q in data if all((data[q].get(k) or {}).get('exec_ms') is not None for k in tmembers + ['pg'])]
 
     def tmeans(k, qs, f):
         by = collections.defaultdict(list)
@@ -161,11 +172,11 @@ def sheets_for(name, data):
     for title, f in (('exec_ms', lambda x: x['exec_ms']), ('plan+exec_ms', lambda x: x['exec_ms'] + (x['plan_ms'] or 0.0))):
         sh = Sheet(f'{name} {title}', 2)
         vals, ov = {}, {}
-        for k in ['pg'] + members:
+        for k in ['pg'] + tmembers:
             vals[k] = tmeans(k, q_time, f)
             v = [f(data[q][k]) for q in q_time]
             ov[k] = (gmean0(v, 0.0), sum(v))
-        last = write_block(sh, COLS, vals, temps, ov, 'time', 2, pg='pg')
+        last = write_block(sh, tcols, vals, temps, ov, 'time', 2, pg='pg')
         sh.put(last + 2, 0, f'{len(q_time)} queries (every configuration and PG has an exec time); ms; see notes')
         out.append(sh)
     return out, len(q_score), len(q_time)
@@ -190,7 +201,7 @@ def main():
     for i, line in enumerate(lines, 1):
         notes.put(i, 0, line)
     sheets.append(notes)
-    ncols = 2 + len(COLS)
+    ncols = 3 + len(COLS)
     sz = zipfile.ZipFile(args.style) if args.style and os.path.exists(args.style) else None
     paper_xlsx_write(args.out, sheets, ncols, sz)
     print(f'wrote {os.path.abspath(args.out)}: {len(sheets)} sheets; ' + '; '.join(notes_extra))
