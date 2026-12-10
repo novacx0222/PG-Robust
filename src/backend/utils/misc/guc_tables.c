@@ -1061,6 +1061,31 @@ struct config_bool ConfigureNamesBool[] =
 		NULL, NULL, NULL
 	},
 	{
+		{"robust_block_keys", PGC_USERSET, DEVELOPER_OPTIONS,
+			gettext_noop("RobDP: looks up a querylet's error profile as <key>@<block> first."),
+			gettext_noop("<block> names the query level (\"main\" for the top level, a CTE's name, "
+						 "...; see robust_block_begin), so that the same alias in two blocks of a "
+						 "multi-block query draws from profiles of its own block; without such a "
+						 "file, <key> as before."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&robust_block_keys,
+		false,
+		NULL, NULL, NULL
+	},
+	{
+		{"robust_block_rows", PGC_USERSET, DEVELOPER_OPTIONS,
+			gettext_noop("RobDP: carries row vectors across query blocks."),
+			gettext_noop("A subquery or CTE scan takes the output rows of its query in each error "
+						 "scenario as its tuples, instead of the point estimate, and a CTE's plan is "
+						 "chosen by the robust selection, as the top level's."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&robust_block_rows,
+		false,
+		NULL, NULL, NULL
+	},
+	{
 		{"robust_search", PGC_USERSET, DEVELOPER_OPTIONS,
 			gettext_noop("Runs RobDP's join search: dominance over the error scenarios."),
 			gettext_noop("When off (and with enable_rows_dist on), paths get their "

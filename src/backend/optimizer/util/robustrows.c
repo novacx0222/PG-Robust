@@ -49,6 +49,7 @@
 #include "optimizer/robustcost.h"
 #include "optimizer/robustprofile.h"
 #include "optimizer/robustrows.h"
+#include "parser/parsetree.h"
 #include "utils/builtins.h"
 #include "utils/json.h"
 #include "utils/lsyscache.h"
@@ -170,8 +171,9 @@ same_str(const char *a, const char *b)
 }
 
 /*
- * Draw the errors of a querylet: profile key, else fallback (if different).
- * NULL if neither profile exists.  The result is a copy the caller may
+ * Draw the errors of a querylet: profile key, else fallback (if different);
+ * with robust_block_keys, "<key>@<block>" (robust_block_name) before both.
+ * NULL if no such profile exists.  The result is a copy the caller may
  * change (pushed, ia, ib); the draws and multipliers are shared.
  */
 static RobustQuerylet *
@@ -210,7 +212,18 @@ make_querylet(PlannerInfo *root, const char *key, const char *fallback,
 	ent->q = NULL;
 	root->robust_qcache = lappend(root->robust_qcache, ent);
 
-	prof = robust_get_profile(key);
+	prof = NULL;
+	if (robust_block_keys)
+	{
+		char	   *bkey = psprintf("%s@%s", key, robust_block_name(root));
+
+		/* (a key too long for a file name is no profile, not a warning) */
+		if (strlen(bkey) < 2 * NAMEDATALEN)
+			prof = robust_get_profile(bkey);
+		pfree(bkey);
+	}
+	if (prof == NULL)
+		prof = robust_get_profile(key);
 	if (prof == NULL && fallback != NULL && strcmp(fallback, key) != 0)
 		prof = robust_get_profile(fallback);
 	x = prof ? robust_draw_errors(prof, inst, sel_est, &bin) : NULL;
@@ -251,7 +264,8 @@ make_querylet(PlannerInfo *root, const char *key, const char *fallback,
 }
 
 /*
- * The "qlet" event (robust_dump_qlets): a querylet's kind ("base" or
+ * The "qlet" event (robust_dump_qlets): a querylet's query level and
+ * block (robust_block_name), kind ("base" or
  * "pair"), profile key and fallback, PostgreSQL's estimate of its
  * selectivity, its relations and its clauses as SQL text, logged whether or
  * not the querylet has a profile.  For building error profiles
@@ -281,6 +295,7 @@ dump_qlet(PlannerInfo *root, const char *kind, const char *key,
 
 	robust_dump_begin(&d, "qlet");
 	robust_dump_int(&d, "level", root->query_level);
+	robust_dump_str(&d, "block", robust_block_name(root));
 	robust_dump_str(&d, "kind", kind);
 	robust_dump_str(&d, "key", key);
 	robust_dump_str(&d, "fallback", fallback);
@@ -1223,35 +1238,102 @@ dump_rel(PlannerInfo *root, RelOptInfo *rel, const char *kind, double sel_est,
 /* ----------------------------------------------------------- row counts */
 
 /*
+ * The output row vector of the query a subquery or CTE scan rel reads
+ * (robust_block_rows), when it differs from the point "tuples" PostgreSQL
+ * gave rel; NULL otherwise.  A subquery's is its final relation's cheapest
+ * total path's, whose rows set_subquery_size_estimates takes; a CTE's is
+ * the path its plan was made from (SS_process_ctes).  Not for a recursive
+ * CTE's self-reference.
+ */
+static RobustVec *
+block_tuples(PlannerInfo *root, RelOptInfo *rel)
+{
+	RangeTblEntry *rte = planner_rt_fetch(rel->relid, root);
+	RobustVec  *v = NULL;
+
+	if (rte->rtekind == RTE_SUBQUERY && rel->subroot != NULL)
+	{
+		RelOptInfo *final = fetch_upper_rel(rel->subroot, UPPERREL_FINAL, NULL);
+		Path	   *p = final->cheapest_total_path;
+
+		if (p != NULL && p->robust != NULL && p->rows == rel->tuples)
+			v = p->robust->rows;
+	}
+	else if (rte->rtekind == RTE_CTE && !rte->self_reference)
+	{
+		PlannerInfo *cteroot = root;
+		Index		levelsup = rte->ctelevelsup;
+		int			ndx = 0;
+		int			plan_id = 0;
+		ListCell   *lc;
+
+		while (levelsup-- > 0 && cteroot != NULL)
+			cteroot = cteroot->parent_root;
+		if (cteroot == NULL)
+			return NULL;
+		foreach(lc, cteroot->parse->cteList)
+		{
+			CommonTableExpr *cte = (CommonTableExpr *) lfirst(lc);
+
+			if (strcmp(cte->ctename, rte->ctename) == 0)
+				break;
+			ndx++;
+		}
+		if (lc != NULL && ndx < list_length(cteroot->cte_plan_ids))
+			plan_id = list_nth_int(cteroot->cte_plan_ids, ndx);
+		if (plan_id > 0)
+		{
+			PlannerInfo *sub = list_nth(root->glob->subroots, plan_id - 1);
+			Plan	   *plan = list_nth(root->glob->subplans, plan_id - 1);
+
+			if (sub->robust_out_rows != NULL && plan->plan_rows == rel->tuples)
+				v = sub->robust_out_rows;
+		}
+	}
+	if (v != NULL)
+	{
+		for (int s = 0; s < v->n; s++)
+			if (v->v[s] != rel->tuples)
+				return v;
+	}
+	return NULL;
+}
+
+/*
  * robust_set_baserel_rows
  *		The row vector of a base relation (or inheritance child, or other
  *		relation sized by set_baserel_size_estimates), whose restriction
  *		selectivity PostgreSQL estimates as sel:
  *
- *		rows[s] = clamp_row_est(tuples * clamp01(sel * m[s]))
+ *		rows[s] = clamp_row_est(tuples[s] * clamp01(sel * m[s]))
+ *
+ *		tuples[s] = tuples except for a subquery or CTE scan with
+ *		robust_block_rows (block_tuples), m[s] = 1 without a querylet.
  */
 void
 robust_set_baserel_rows(PlannerInfo *root, RelOptInfo *rel, Selectivity sel)
 {
 	RobustQuerylet *q = robust_base_querylet(root, rel, sel);
+	RobustVec  *tuples = robust_block_rows ? block_tuples(root, rel) : NULL;
 
 	rel->robust_rows = NULL;
 	rel->robust_querylets = NIL;
-	if (q != NULL)
+	rel->robust_tuples = tuples;
+	if (q != NULL || tuples != NULL)
 	{
-		RobustVec  *rows = robust_vec_make(q->mult->n);
+		RobustVec  *rows = robust_vec_make(error_sample_count);
 
 		for (int s = 0; s < rows->n; s++)
 		{
-			double		p = sel * q->mult->v[s];
+			double		p = q ? sel * q->mult->v[s] : sel;
 			double		nrows;
 
 			CLAMP_PROBABILITY(p);
-			nrows = rel->tuples * p;
+			nrows = (tuples ? robust_vec_at(tuples, s) : rel->tuples) * p;
 			rows->v[s] = clamp_row_est(nrows);
 		}
 		rel->robust_rows = rows;
-		rel->robust_querylets = list_make1(q);
+		rel->robust_querylets = q ? list_make1(q) : NIL;
 		(void) rows_set(root, rows, rel->rows);
 	}
 

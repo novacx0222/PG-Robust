@@ -37,6 +37,7 @@
 #include "optimizer/planmain.h"
 #include "optimizer/planner.h"
 #include "optimizer/prep.h"
+#include "optimizer/robust.h"
 #include "optimizer/tlist.h"
 #include "parser/parse_coerce.h"
 #include "parser/parsetree.h"
@@ -238,6 +239,7 @@ recurse_set_operations(Node *setOp, PlannerInfo *root,
 		Assert(root->plan_params == NIL);
 
 		/* Generate a subroot and Paths for the subquery */
+		robust_block_child_rel(root, rtr->rtindex);	/* RobDP: its block name */
 		subroot = rel->subroot = subquery_planner(root->glob, subquery,
 												  root,
 												  false,

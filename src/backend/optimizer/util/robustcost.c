@@ -55,6 +55,7 @@ static int	replay_s = -1;		/* and its scenario, -1 for the point */
 struct Replay;
 static struct Replay *vec_R = NULL; /* the path being costed so, if any */
 static double scenario_rel_rows(const RelOptInfo *rel);
+static double scenario_rel_tuples(const RelOptInfo *rel);
 static bool scenario_enter(void);
 static void scenario_leave(bool entered);
 static const char *path_type_name(Path *path);
@@ -562,6 +563,15 @@ rel_rows_at(const RelOptInfo *rel, int s)
 	return rel->rows;
 }
 
+/* Its tuples (robust_block_rows: a subquery or CTE scan's vary) */
+static inline double
+rel_tuples_at(const RelOptInfo *rel, int s)
+{
+	if (s >= 0 && rel->robust_tuples != NULL)
+		return robust_vec_at(rel->robust_tuples, s);
+	return rel->tuples;
+}
+
 /*
  * estimate_hash_bucket_stats in a replay.
  *
@@ -976,14 +986,16 @@ bucket_fills_done(HashPath *path)
 
 /*
  * The result depends on the scenario only through the buckets and the rows
- * of the base relation of the hash key, so it is cached under (clause,
- * side, buckets, those rows).
+ * (and tuples, which vary only with robust_block_rows) of the base relation
+ * of the hash key, so it is cached under (clause, side, buckets, those rows
+ * and tuples).
  */
 typedef struct BucketKey
 {
 	const RestrictInfo *rinfo;
 	double		vb;
 	double		rows;
+	double		tuples;
 	int			right;
 } BucketKey;
 
@@ -1066,6 +1078,7 @@ robust_replay_bucket_stats(PlannerInfo *root, RestrictInfo *rinfo, bool right,
 	k.rinfo = rinfo;
 	k.vb = vb;
 	k.rows = scenario_rel_rows(root->simple_rel_array[relid]);
+	k.tuples = scenario_rel_tuples(root->simple_rel_array[relid]);
 	k.right = right;
 	e = (BucketEntry *) hash_search(st->bucket_cache, &k, HASH_ENTER, &found);
 	if (!found)
@@ -1108,6 +1121,7 @@ typedef struct GroupsKey
 	const RelOptInfo *rel[GROUPS_MAXVARS];
 	int			attno[GROUPS_MAXVARS];
 	double		rows[GROUPS_MAXVARS];	/* of rel[i] */
+	double		tuples[GROUPS_MAXVARS]; /* of rel[i] (robust_block_rows) */
 	double		input_rows;
 } GroupsKey;
 
@@ -1193,7 +1207,10 @@ robust_replay_num_groups(PlannerInfo *root, List *exprs, double input_rows,
 	if (k.nvars < 0)
 		return num_groups_now(root, exprs, input_rows, estinfo);
 	for (int i = 0; i < k.nvars; i++)
+	{
 		k.rows[i] = scenario_rel_rows(k.rel[i]);
+		k.tuples[i] = scenario_rel_tuples(k.rel[i]);
+	}
 	k.input_rows = input_rows;
 
 	if (st->groups_cache == NULL)
@@ -1324,6 +1341,9 @@ add_base_rels(Slots *sl, PlannerInfo *root)
 
 		if (rel != NULL && rel->robust_rows != NULL)
 			slot_add(sl, &rel->rows, rel->robust_rows);
+		/* a subquery or CTE scan's tuples (robust_block_rows: cost_ctescan) */
+		if (rel != NULL && rel->robust_tuples != NULL)
+			slot_add(sl, &rel->tuples, rel->robust_tuples);
 	}
 }
 
@@ -2986,6 +3006,13 @@ static double
 scenario_rel_rows(const RelOptInfo *rel)
 {
 	return rel_rows_at(rel, vec_R != NULL ? replay_s : -1);
+}
+
+/* The same for its tuples */
+static double
+scenario_rel_tuples(const RelOptInfo *rel)
+{
+	return rel_tuples_at(rel, vec_R != NULL ? replay_s : -1);
 }
 
 /*

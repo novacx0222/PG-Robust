@@ -63,6 +63,7 @@ typedef struct RelSave
 {
 	RelOptInfo *rel;
 	double		rows;
+	double		tuples;			/* (robust_block_rows: robust_tuples) */
 	List	   *pathlist;
 	List	   *partial_pathlist;
 	Path	   *cheapest_startup_path;
@@ -268,6 +269,7 @@ view_rel(RobustSearch *rs, RelOptInfo *rel, int s)
 
 	r->rel = rel;
 	r->rows = rel->rows;
+	r->tuples = rel->tuples;
 	r->pathlist = rel->pathlist;
 	r->partial_pathlist = rel->partial_pathlist;
 	r->cheapest_startup_path = rel->cheapest_startup_path;
@@ -285,6 +287,7 @@ view_rel(RobustSearch *rs, RelOptInfo *rel, int s)
 	rs->rel_saves = lappend(rs->rel_saves, r);
 
 	rel->rows = vec_at(rel->robust_rows, rel->rows, s);
+	rel->tuples = vec_at(rel->robust_tuples, rel->tuples, s);
 	foreach(lc, rel->ppilist)
 	{
 		ParamPathInfo *ppi = (ParamPathInfo *) lfirst(lc);
@@ -362,6 +365,7 @@ unview(RobustSearch *rs)
 		RelOptInfo *rel = r->rel;
 
 		rel->rows = r->rows;
+		rel->tuples = r->tuples;
 		rel->pathlist = r->pathlist;
 		rel->partial_pathlist = r->partial_pathlist;
 		rel->cheapest_startup_path = r->cheapest_startup_path;

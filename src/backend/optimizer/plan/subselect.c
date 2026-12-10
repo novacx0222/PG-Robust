@@ -31,6 +31,7 @@
 #include "optimizer/planmain.h"
 #include "optimizer/planner.h"
 #include "optimizer/prep.h"
+#include "optimizer/robust.h"
 #include "optimizer/robustcost.h"
 #include "optimizer/subselect.h"
 #include "parser/parse_relation.h"
@@ -173,6 +174,10 @@ make_subplan(PlannerInfo *root, Query *orig_subquery,
 	Plan	   *plan;
 	List	   *plan_params;
 	Node	   *result;
+	char	   *block;
+
+	/* RobDP: the block name of this sublink's plans, "sl<k>" */
+	block = psprintf("sl%d", ++root->robust_nsublinks);
 
 	/*
 	 * Copy the source Query node.  This is a quick and dirty kluge to resolve
@@ -219,6 +224,7 @@ make_subplan(PlannerInfo *root, Query *orig_subquery,
 	Assert(root->plan_params == NIL);
 
 	/* Generate Paths for the subquery */
+	robust_block_child(root, block);
 	subroot = subquery_planner(root->glob, subquery,
 							   root,
 							   false, tuple_fraction);
@@ -266,6 +272,7 @@ make_subplan(PlannerInfo *root, Query *orig_subquery,
 		if (subquery)
 		{
 			/* Generate Paths for the ANY subquery; we'll need all rows */
+			robust_block_child(root, block);
 			subroot = subquery_planner(root->glob, subquery,
 									   root,
 									   false, 0.0);
@@ -979,6 +986,7 @@ SS_process_ctes(PlannerInfo *root)
 		 * Generate Paths for the CTE query.  Always plan for full retrieval
 		 * --- we don't have enough info to predict otherwise.
 		 */
+		robust_block_child(root, cte->ctename);	/* RobDP: its block name */
 		subroot = subquery_planner(root->glob, subquery,
 								   root,
 								   cte->cterecursive, 0.0);
@@ -997,6 +1005,19 @@ SS_process_ctes(PlannerInfo *root)
 		 */
 		final_rel = fetch_upper_rel(subroot, UPPERREL_FINAL, NULL);
 		best_path = final_rel->cheapest_total_path;
+
+		/*
+		 * RobDP (robust_block_rows): the robust selection's choice, as at the
+		 * top level (get_cheapest_fractional_path is cheapest_total_path when
+		 * it does not select), and the chosen path's row vector for the CTE's
+		 * scans (robust_set_baserel_rows)
+		 */
+		if (robust_block_rows)
+		{
+			best_path = get_cheapest_fractional_path(final_rel, 0.0);
+			if (best_path->robust != NULL)
+				subroot->robust_out_rows = best_path->robust->rows;
+		}
 
 		plan = create_plan(subroot, best_path);
 

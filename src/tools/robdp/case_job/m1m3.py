@@ -35,6 +35,16 @@ and the configurations without running anything.
 Defaults: 8 workers per Gather, no bitmap plans and no GEQO in any run, all
 templates but 29.
     python3 m1m3.py --out res.json --report
+
+--scores DIR: every robust configuration's EXPLAIN also writes the planner's score line
+(score_filename) to DIR/<mode>/<template>/<query>.<tag>.jsonl, and the row keeps score (the
+final relation's, by the main objective), score_complete (the top join's best complete path
+against C*) and obj; --report then prints the scores too.  A mode's scores are against its own
+error model (its envelope): m7 and m7b have different ones on multi-block queries.
+
+DSB (experiments/dsb): m7b is m7 with robust_block_keys and robust_block_rows (branch
+dev/dsb_m7); with --m7_bin and --m7b_bin the same dev/dsb_m7 build, m7 is m7 bit for bit
+(the two GUCs are off) and the server is not restarted between them.
 """
 import argparse
 import fcntl
@@ -54,7 +64,7 @@ ROOT = os.environ.get('ROBDP_HOME', os.path.expanduser('~/RobDP'))
 def default_bin(mode):
     """<ROOT>/install/<mode>/bin, else the local build names of m1 / m3"""
     legacy = {'m1': 'p0-release', 'm3': 'v2-release', 'm4': 'v2-release', 'm5': 'v2-release', 'm6': 'v2-release',
-              'm7': 'v2-release'}
+              'm7': 'v2-release', 'm7b': 'dsb-release'}
     for name in (mode, legacy.get(mode)):
         if name and os.path.isdir(f'{ROOT}/install/{name}/bin'):
             return f'{ROOT}/install/{name}/bin'
@@ -68,8 +78,10 @@ INSTALL = {}   # mode -> bin directory, from --m0_bin / --m1_bin / --m3_bin / --
 # m5 bit for bit; off: a complete selection keeps exactly add_path_limit + retain_path_limit paths, as v20);
 # m7: robdp-m7, m6 with robust_tie_break = original (MODE_GUCS: ties as v20 but reproducible, no Path
 # pointers; robust_tie_break = cost, the binary's default, is m6 bit for bit).  m3 ... m7 take the same settings.
-MODES = ('m0', 'm1', 'm3', 'm4', 'm5', 'm6', 'm7')
-MODE_GUCS = {'m7': {'robust_tie_break': 'original'}}   # mode -> {GUC: value} for every robust configuration
+MODES = ('m0', 'm1', 'm3', 'm4', 'm5', 'm6', 'm7', 'm7b')
+MODE_GUCS = {'m7': {'robust_tie_break': 'original'},   # mode -> {GUC: value} for every robust configuration
+             # m7b: m7 with the query blocks (dev/dsb_m7): per-block profiles, rows through CTE / subquery scans
+             'm7b': {'robust_tie_break': 'original', 'robust_block_keys': 'on', 'robust_block_rows': 'on'}}
 TEMPLATES = ','.join(str(t) for t in range(1, 34) if t != 29)   # 29: its released sample-50.csv is another script's
 LOCAL16 = '1,2,3,4,5,11,12,13,14,21,22,23,27,28,32,33'   # the templates of the laptop's 14-table imdb
 # name: (main objective, retain strategy, retain_path_limit, add_path_limit), as case_job/ep8.py
@@ -282,15 +294,35 @@ def shape(n):
     return n['Node Type'] + (('(' + rel + ')') if rel else '') + (('[' + ', '.join(kids) + ']') if kids else '')
 
 
-def run_query(srv, sql, configs, prof, args):
+def score_file(args, mode, t, name, tag):
+    """--scores: <dir>/<mode>/<template>/<query>.<tag>.jsonl, emptied; None without --scores"""
+    if not args.scores:
+        return None
+    d = os.path.abspath(f'{args.scores}/{mode}/{t}')
+    os.makedirs(d, exist_ok=True)
+    f = f'{d}/{name}.{tag}.jsonl'
+    open(f, 'w').close()
+    return f
+
+
+def run_query(srv, sql, configs, prof, args, t=None, name=None):
     srv.explain(sql, '', True)   # warm-up, not recorded
     row, timed = {}, {}
     for tag in ['pg'] + ([] if srv.mode == 'm0' else configs):
         try:
             st = '' if tag == 'pg' else robust_sets(srv.mode, prof, tag, args)
+            sf = None if tag == 'pg' else score_file(args, srv.mode, t, name, tag)
+            if sf:
+                st += "SET score_filename = '%s';\n" % sf
             p = srv.explain(sql, st, False)
             sh = shape(p['Plan'])
             d = dict(cost=p['Plan']['Total Cost'], shape=sh, plan_ms=p['Planning Time'])
+            if sf:
+                lines = [x for x in open(sf) if x.strip()]
+                if lines:
+                    rec = json.loads(lines[-1])
+                    d.update(score=rec.get('score'), score_complete=rec.get('score_complete'),
+                             obj=rec.get('obj'))
             if sh not in timed:
                 ms = []
                 for _ in range(args.repeat):
@@ -332,6 +364,24 @@ def report(res):
                             f" {sum(r[cfg]['plan_ms'] for r in rs) / 1e3:8.2f} {sum(r['pg']['plan_ms'] for r in rs) / 1e3:8.2f}"
                             f" {sum(r[cfg]['same_as_pg'] for r in rs):4d}")
             print('  '.join(line))
+    scored = [c for c in cfgs if any('score' in v.get(c, {}) for v in rows.values())]
+    for cfg in scored:
+        print(f'\n== {cfg}: planner scores (each mode against its own error model): mean score (final relation, '
+              f'main objective), mean score_complete (top join, against C*), and n')
+        temps = sorted({k.split('|')[1].rsplit('_testing', 1)[0] for k in rows}, key=lambda t: int(t.split('-')[0]))
+        print('template  ' + '  '.join(f'{m}:score  {m}:score_c  {m}:n' for m in modes if m != 'm0'))
+        for t in temps + ['ALL']:
+            line = [f'{t:8s}']
+            for m in modes:
+                if m == 'm0':
+                    continue
+                rs = [v[cfg] for k, v in rows.items() if k.startswith(m + '|') and cfg in v
+                      and (t == 'ALL' or k.split('|')[1].startswith(t + '_'))]
+                sc = [r['score'] for r in rs if r.get('score') is not None]
+                scc = [r['score_complete'] for r in rs if r.get('score_complete') is not None]
+                line.append(f"{statistics.mean(sc) if sc else float('nan'):10.4g} "
+                            f"{statistics.mean(scc) if scc else float('nan'):10.4g} {len(sc):4d}")
+            print('  '.join(line))
     errs = [(k, c) for k, v in rows.items() for c, d in v.items() if isinstance(d, dict) and 'err' in d]
     tos = [(k, c) for k, v in rows.items() for c, d in v.items() if isinstance(d, dict) and d.get('ms') == math.inf]
     print(f'\nerrors: {len(errs)} {errs[:5]}\ntimeouts: {len(tos)} {tos[:10]}')
@@ -368,6 +418,8 @@ def main():
     ap.add_argument('--bins', type=int, default=2)
     ap.add_argument('--seed', type=int, default=42)
     ap.add_argument('--extra_gucs', default='', help='a=b,c=d added to every robust configuration')
+    ap.add_argument('--scores', default='', help='record the planner\'s score lines (score_filename) under this '
+                    'directory, and keep score / score_complete / obj in the rows')
     ap.add_argument('--report', action='store_true')
     ap.add_argument('--dry_run', action='store_true')
     args = ap.parse_args()
@@ -384,6 +436,7 @@ def main():
     res['meta'] = dict(templates=args.templates, per=args.per, repeat=args.repeat, configs=configs,
                        workload=args.workload, samples=args.samples, bins=args.bins, timeout=args.timeout,
                        par=args.par, base_gucs=args.base_gucs, extra_gucs=args.extra_gucs, profiles=args.profiles,
+                       scores=args.scores, mode_gucs={m: MODE_GUCS.get(m, {}) for m in args.modes.split(',')},
                        modes=args.modes, bins_dirs={m: INSTALL[m] for m in args.modes.split(',')})
     work = []
     for q in args.templates.split(','):
@@ -407,7 +460,7 @@ def main():
         for i, (t, name, sql) in enumerate(todo):
             q0 = time.time()
             prof = f'{args.profiles}/{args.workload}/{t}'
-            row = run_query(srv, sql, configs, prof, args)
+            row = run_query(srv, sql, configs, prof, args, t, name)
             row['wall_s'] = round(time.time() - q0, 2)
             res['rows'][f'{mode}|{name}'] = row
             tmp = args.out + '.tmp'

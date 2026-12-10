@@ -7,6 +7,10 @@
     dsb_ep.py all              stage, dump, count, write
     dsb_ep.py check            coverage: the querylets of test queries without a profile file
 
+Templates: --templates spj (default: the 13 single-block ones, from PAR2QO's split), mb (the 15
+multi-block ones, from dsqgen: <ROOT>/data/dsb/queries-mb/<t>/query_<i>.sql, i = 0..199 testing,
+200..249 training, the last statement of a file), all, or a list.
+
 A querylet is what m2 multiplies (robustrows.c): a base relation's restriction clauses
 (key = alias) or the join clauses between two relations (key = "a=b", sorted).  The
 server logs each one it looks up, with PostgreSQL's estimate sel_est and its clauses as
@@ -25,6 +29,17 @@ counts (base: tuples * sel_est * m; inner join: o * i * jsel * m).  One profile 
 a pair can be met with different subsets of its clauses (e.g. ss=sr with 3 or 2 of its
 columns), each a point of its own, binned apart by sel_est.  A pair with an empty side
 (|sigma_a(A)| = 0) has no point.
+
+Multi-block queries (the m2 build with robust_block_keys): every query level PostgreSQL plans
+on its own is a block -- "main", a CTE's name, a FROM subquery's alias, "sl<k>" for a sublink
+planned as a SubPlan, nested as "x.sl1" (robust_block_begin) -- and the dump gives each
+querylet's block.  A querylet is counted when all its relations are tables and its clauses
+(and its sides' restrictions) have no Param or SubPlan: a correlated subquery's clause on the
+outer row, or a comparison with an initplan's value, has no single truth.  `write` writes
+each key's points from every block to <key>.txt (what m7 reads), and when the key is met in
+two or more blocks of the template, each block's to <key>@<block>.txt too (what
+robust_block_keys reads first).  A key met in one block only has no @-file, so
+robust_block_keys draws it as m7 does (same file, same seed).
 
 Statistics: run every step on the database the experiments use, with no ANALYZE in
 between (sel_est depends on pg_statistic); `dump` records the pg_stats md5.
@@ -45,6 +60,9 @@ import time
 ROOT = os.environ.get('ROBDP_HOME', os.path.expanduser('~/RobDP'))
 PAR2QO = f'{ROOT}/PG-PAR2QO/code/carver/dsb_cardrange_workload'
 SPJ = ['013', '018', '019', '025', '027', '040', '050', '072', '084', '085', '091', '099', '100']
+MB = ['010', '014', '023', '030', '031', '038', '039', '054', '058', '075', '080', '083', '087', '092', '094']
+MB_DIR = f'{ROOT}/data/dsb/queries-mb'
+MB_TEST, MB_TRAIN = range(0, 200), range(200, 250)
 FINGERPRINT = ("SELECT md5(string_agg(tablename || '.' || attname || ':' || null_frac || ':' || n_distinct || ':' || "
                "coalesce(most_common_vals::text, '') || coalesce(most_common_freqs::text, '') || "
                "coalesce(histogram_bounds::text, ''), '|' order by tablename, attname)) "
@@ -75,13 +93,26 @@ def wdir(args, t):
     return f'{args.out}/queries/{t}-0_{args.workload}/raw_data'
 
 
+def mb_sql(t, i):
+    """The last statement of dsqgen's query_<i>.sql (039 has two: 39a, 39b)."""
+    stmts = [x.strip() for x in open(f'{MB_DIR}/{t}/query_{i}.sql').read().split(';')]
+    stmts = [x for x in stmts if re.search(r'\bselect\b', x, re.I)]
+    return stmts[-1]
+
+
 def cmd_stage(args):
     for t in args.templates:
-        src = f'{PAR2QO}/dsb_{t}_original/{args.workload}/inputs/PQO'
         d = wdir(args, t)
         os.makedirs(d, exist_ok=True)
-        train = json.load(open(f'{src}/{t}_training_50.json'))
-        test = json.load(open(f'{src}/{t}_testing_200.json'))
+        if t in MB:
+            if args.workload != 'gaussian':
+                sys.exit(f'{t}: the multi-block queries are dsqgen\'s gaussian ones, not {args.workload}')
+            train = {f'{t}_training_50_{i - MB_TRAIN[0]}': mb_sql(t, i) for i in MB_TRAIN}
+            test = {f'{t}_testing_200_{i}': mb_sql(t, i) for i in MB_TEST}
+        else:
+            src = f'{PAR2QO}/dsb_{t}_original/{args.workload}/inputs/PQO'
+            train = json.load(open(f'{src}/{t}_training_50.json'))
+            test = json.load(open(f'{src}/{t}_testing_200.json'))
         json.dump(train, open(f'{d}/{t}-0_training_50.json', 'w'), indent=1)
         json.dump(test, open(f'{d}/{t}-0_testing.json', 'w'), indent=1)
         norm = lambda s: ' '.join(s.split())
@@ -114,12 +145,18 @@ def dump_query(args, sql):
         ev = json.loads(line[i + 6:])
         if ev.get('ev', ev.get('event')) != 'qlet':
             continue
-        sig = (ev['level'], ev['kind'], ev['key'], tuple(r['relid'] for r in ev['rels']),
+        if 'block' not in ev:           # a build from before the block field: one block only
+            if ev['level'] != 1:
+                raise RuntimeError('a querylet below the top query level without its block: the server '
+                                   'must run the dev/dsb_m7 build (install/dsb-release) for multi-block queries')
+            ev['block'] = 'main'
+        sig = (ev['level'], ev['block'], ev['kind'], ev['key'], tuple(r['relid'] for r in ev['rels']),
                tuple(ev['clauses']), ev['sel_est'])
         if sig in seen:
             continue
         seen.add(sig)
-        qlets.append({k: ev[k] for k in ('level', 'kind', 'key', 'fallback', 'sel_est', 'rels', 'clauses')})
+        qlets.append({k: ev[k] for k in ('level', 'block', 'kind', 'key', 'fallback', 'sel_est', 'rels',
+                                         'clauses')})
     if not qlets:
         raise RuntimeError('no qlet events: is the server the m2 build with robust_dump_qlets?')
     return qlets
@@ -153,9 +190,22 @@ def side_sql(rel):
     return f'{rel["table"]} AS {rel["name"]}'
 
 
+def block(q):
+    return q.get('block', 'main')
+
+
 def base_of(qlets):
-    """relid -> the base querylet of that relation in one query."""
-    return {q['rels'][0]['relid']: q for q in qlets if q['kind'] == 'base' and q['level'] == 1}
+    """(block, relid) -> the base querylet of that relation in one query (relids are a block's)."""
+    return {(block(q), q['rels'][0]['relid']): q for q in qlets if q['kind'] == 'base'}
+
+
+# a clause on an outer query's row or an initplan's value ($n), or with a subquery: no single truth
+UNCOUNTABLE = re.compile(r'\$\d+|\bSubPlan\b|\bInitPlan\b')
+
+
+def countable(q):
+    return (all(r['table'] for r in q['rels'])
+            and not any(UNCOUNTABLE.search(c) for c in q['clauses']))
 
 
 EQ = re.compile(r'^\(([A-Za-z_][\w$]*)\.([A-Za-z_][\w$]*) = ([A-Za-z_][\w$]*)\.([A-Za-z_][\w$]*)\)$')
@@ -187,6 +237,8 @@ def grouped(rel, cols, where):
 
 def qlet_sqls(q, bases):
     """{'all': SQL counting the querylet's rows, 'a'/'b': SQL of its sides (pairs)}, or None."""
+    if not countable(q):
+        return None
     if q['kind'] == 'base':
         r = q['rels'][0]
         return {'all': f'SELECT count(*) FROM {side_sql(r)} WHERE ' + ' AND '.join(q['clauses'])}
@@ -195,7 +247,9 @@ def qlet_sqls(q, bases):
     a, b = q['rels']
     where, out, side_where = [], {}, {}
     for k, r in (('a', a), ('b', b)):
-        bq = bases.get(r['relid'])
+        bq = bases.get((block(q), r['relid']))
+        if bq is not None and not countable(bq):
+            return None
         side_where[k] = bq['clauses'] if bq is not None else []
         if bq is not None:
             where += bq['clauses']
@@ -250,8 +304,6 @@ def all_sqls(args):
         for qlets in json.load(open(p))['queries'].values():
             bases = base_of(qlets)
             for q in qlets:
-                if q['level'] != 1:
-                    continue
                 s = qlet_sqls(q, bases)
                 for k in ('all', 'a', 'b'):
                     if s and s.get(k):
@@ -344,21 +396,21 @@ def cmd_write(args):
         manifest.setdefault('pg_stats_md5', dump['pg_stats_md5'])
         if dump['pg_stats_md5'] != manifest['pg_stats_md5']:
             sys.exit(f'{t}: dumped with pg_stats md5 {dump["pg_stats_md5"]}, others {manifest["pg_stats_md5"]}')
-        pts, info, other = {}, {}, 0
+        pts, info = {}, {}
+        bpts = {}                       # (key, block) -> points
         for qname, qlets in dump['queries'].items():
             bases = base_of(qlets)
             for q in qlets:
-                if q['level'] != 1:
-                    other += 1
-                    continue
-                key = q['key']
-                inf = info.setdefault(key, {'kind': q['kind'], 'fallback': q['fallback'],
+                key, blk = q['key'], block(q)
+                inf = info.setdefault(key, {'kind': q['kind'], 'fallback': q['fallback'], 'blocks': {},
                                             'clause_sets': set(), 'points': 0, 'skipped': {}})
+                inf['blocks'].setdefault(blk, 0)
                 inf['clause_sets'].add(tuple(re.sub(r"'[^']*'|\b\d+(\.\d+)?\b", '?', c) for c in q['clauses']))
                 s = qlet_sqls(q, bases)
                 why = None
                 if s is None:
-                    why = 'not 2 relations'
+                    why = ('not countable' if not countable(q) else
+                           'not 2 relations' if len(q['rels']) != 2 else 'side not countable')
                 elif cnt(s['all']) is None:
                     why = 'not counted'
                 elif q['kind'] == 'base':
@@ -378,25 +430,38 @@ def cmd_write(args):
                     continue
                 sel = min(max(sel, 0.0), 1.0)
                 pts.setdefault(key, []).append((sel, q['sel_est'], qname))
+                bpts.setdefault((key, blk), []).append((sel, q['sel_est'], qname))
                 inf['points'] += 1
+                inf['blocks'][blk] += 1
         d = f'{root}/{t}-0'
         os.makedirs(d, exist_ok=True)
         for old in os.listdir(d):
             if old.endswith('.txt'):
                 os.remove(f'{d}/{old}')
-        for key, p in pts.items():
-            with open(f'{d}/{key}.txt', 'w') as f:
+        files = {key: p for key, p in pts.items()}
+        for (key, blk), p in bpts.items():
+            if len(info[key]['blocks']) >= 2:        # met in two or more blocks: a file per block
+                if len(f'{key}@{blk}') >= 128:       # robustrows.c does not look such a key up
+                    info[key].setdefault('block_keys_too_long', []).append(blk)
+                    continue
+                files[f'{key}@{blk}'] = p
+        for name, p in files.items():
+            with open(f'{d}/{name}.txt', 'w') as f:
                 for st, se, _ in p:
                     f.write(f'{st!r} {se!r}\n')
+        for key, p in pts.items():
             lr = [math.log10(st / se) for st, se, _ in p if st > 0 and se > 0]
             info[key]['median_log10_true_over_est'] = round(statistics.median(lr), 3) if lr else None
             info[key]['zero_true'] = sum(st == 0 for st, _, _ in p)
         for v in info.values():
             v['clause_sets'] = len(v['clause_sets'])
-        manifest['templates'][t] = {'queries': len(dump['queries']), 'other_levels': other,
-                                    'profiles': len(pts), 'querylets': info}
+        blocks = sorted({b for v in info.values() for b in v['blocks']})
+        nb = sum(1 for f in files if '@' in f)
+        manifest['templates'][t] = {'queries': len(dump['queries']), 'blocks': blocks,
+                                    'profiles': len(pts), 'block_profiles': nb, 'querylets': info}
         miss = sorted(k for k, v in info.items() if v['points'] == 0)
-        print(f'{t}: {len(pts)} profiles, {sum(len(p) for p in pts.values())} points'
+        print(f'{t}: {len(pts)} profiles' + (f' + {nb} per block ({len(blocks)} blocks)' if nb else '')
+              + f', {sum(len(p) for p in pts.values())} points'
               + (f'; no points: {", ".join(miss)}' if miss else ''))
     os.makedirs(root, exist_ok=True)
     json.dump(manifest, open(f'{root}/manifest.json', 'w'), indent=1)
@@ -406,29 +471,34 @@ def cmd_write(args):
 # ------------------------------------------------------------------ check
 
 def cmd_check(args):
-    """Plan the first --check_n test queries of each template and list the
-    querylets (level 1) that have no profile, by key or fallback."""
+    """Plan the first --check_n test queries of each template and list the querylets that
+    have no profile: by <key>@<block> (robust_block_keys), key or fallback."""
     root = f'{args.out}/m3/{args.workload}'
-    tot = [0, 0]
+    tot = [0, 0, 0]
     for t in args.templates:
         have = {f[:-4] for f in os.listdir(f'{root}/{t}-0') if f.endswith('.txt')} \
             if os.path.isdir(f'{root}/{t}-0') else set()
         test = json.load(open(f'{wdir(args, t)}/{t}-0_testing.json'))
-        miss, n = {}, 0
+        miss, n, own = {}, 0, 0
         for name in list(test)[:args.check_n]:
             seen = set()
             for q in dump_query(args, test[name]):
-                if q['level'] != 1 or (q['key'], tuple(q['clauses'])) in seen:
+                sig = (block(q), q['key'], tuple(q['clauses']))
+                if sig in seen:
                     continue
-                seen.add((q['key'], tuple(q['clauses'])))
+                seen.add(sig)
                 n += 1
+                own += f"{q['key']}@{block(q)}" in have
                 if q['key'] not in have and q['fallback'] not in have:
-                    miss[q['key']] = miss.get(q['key'], 0) + 1
+                    k = q['key'] if block(q) == 'main' else f"{q['key']}@{block(q)}"
+                    miss[k] = miss.get(k, 0) + 1
         tot[0] += n
         tot[1] += sum(miss.values())
+        tot[2] += own
         print(f'{t}: {n} querylet uses in {min(args.check_n, len(test))} test queries, '
-              f'{sum(miss.values())} without a profile' + (f': {miss}' if miss else ''))
-    print(f'all: {tot[1]} of {tot[0]} without a profile')
+              f'{sum(miss.values())} without a profile' + (f' {miss}' if miss else '')
+              + (f'; {own} with a profile of their block' if own else ''))
+    print(f'all: {tot[1]} of {tot[0]} without a profile, {tot[2]} with one of their block')
 
 
 # ------------------------------------------------------------------ main
@@ -436,7 +506,8 @@ def cmd_check(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('step', choices=['stage', 'dump', 'count', 'write', 'all', 'check'])
-    ap.add_argument('--templates', default=','.join(SPJ), help='comma-separated (default: the 13 SPJ templates)')
+    ap.add_argument('--templates', default='spj', help='spj (default: the 13 single-block templates), mb (the 15 '
+                    'multi-block ones), all, or a comma-separated list')
     ap.add_argument('--workload', default='gaussian', help='PAR2QO workload directory (default gaussian)')
     ap.add_argument('--out', default=f'{ROOT}/data/dsb-ep')
     ap.add_argument('--psql', default=os.environ.get('PSQL', f'{ROOT}/install/v2-release/bin/psql'))
@@ -452,7 +523,7 @@ def main():
     ap.add_argument('--check_n', type=int, default=20, help='check: test queries per template')
     ap.add_argument('--force', action='store_true', help='dump: redo templates already dumped')
     args = ap.parse_args()
-    args.templates = args.templates.split(',')
+    args.templates = {'spj': SPJ, 'mb': MB, 'all': SPJ + MB}.get(args.templates) or args.templates.split(',')
     steps = ['stage', 'dump', 'count', 'write'] if args.step == 'all' else [args.step]
     for s in steps:
         print(f'== {s}')

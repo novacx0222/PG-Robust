@@ -575,6 +575,19 @@ struct PlannerInfo
 	 * planning may free those paths); NULL if no selecting join search ran.
 	 */
 	struct RobustTopScores *robust_top pg_node_attr(read_write_ignore);
+
+	/*
+	 * RobDP blocks (optimizer/robust.h, robust_block_begin): this query
+	 * level's block name, NULL for the top level ("main"); the name the
+	 * next subquery_planner() call under this level takes (set by its
+	 * caller, consumed by the call); the sublinks planned so far; the row
+	 * vector of the plan made from this level when it is a CTE's
+	 * (robust_block_rows), NULL otherwise.
+	 */
+	char	   *robust_block pg_node_attr(read_write_ignore);
+	char	   *robust_child_block pg_node_attr(read_write_ignore);
+	int			robust_nsublinks pg_node_attr(read_write_ignore);
+	struct RobustVec *robust_out_rows pg_node_attr(read_write_ignore);
 };
 
 
@@ -1080,6 +1093,12 @@ typedef struct RelOptInfo
 	 * first candidate
 	 */
 	struct RobustTwins *robust_twins pg_node_attr(read_write_ignore);
+
+	/*
+	 * RobDP (robust_block_rows): "tuples" in each error scenario for a
+	 * subquery or CTE scan whose query's output rows vary, else NULL
+	 */
+	struct RobustVec *robust_tuples pg_node_attr(read_write_ignore);
 } RelOptInfo;
 
 /*

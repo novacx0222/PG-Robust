@@ -29,6 +29,8 @@ char	   *robust_envelope_save_file = NULL;
 char	   *robust_envelope_load_file = NULL;
 bool		robust_debug_dump = false;
 bool		robust_dump_qlets = false;
+bool		robust_block_keys = false;
+bool		robust_block_rows = false;
 bool		robust_search = true;
 bool		robust_envelope = true;
 bool		robust_select_dedup = true;
@@ -202,6 +204,86 @@ robust_instance_relid(PlannerInfo *root, Index relid)
 	while (is_inheritance_child(root, relid))
 		relid = root->append_rel_array[relid]->parent_relid;
 	return relid;
+}
+
+/* ---------------------------------------------------------------- blocks */
+
+/*
+ * Query blocks (DSB's multi-block queries; robust_block_keys,
+ * robust_dump_qlets).  Every query level PostgreSQL plans separately is a
+ * block: the top level is "main"; a level below it is named by the caller
+ * of subquery_planner(), from its place in the parent level:
+ *
+ *	- a CTE planned on its own (SS_process_ctes): the CTE's name;
+ *	- a subquery in FROM, a UNION ALL member or a set operation's leaf: its
+ *	  robust_rel_name() in the parent, e.g. "x", "SELECT1" ("*SELECT* 1"
+ *	  without the characters a file name should not have);
+ *	- a sublink planned as a SubPlan (make_subplan): "sl<k>", the parent's
+ *	  k-th one (both of the plans make_subplan may make for it share it).
+ *
+ * below "main" a name is its parent's plus "." plus its own, e.g.
+ * "frequent_ss_items" or "x.sl1".  The names depend on the query's
+ * structure only, so the queries of one template have the same blocks.
+ */
+
+/*
+ * robust_block_begin
+ *		Name query level root, whose parent level is parent_root (NULL: the
+ *		top level), from the name the caller gave it (robust_block_child).
+ */
+void
+robust_block_begin(PlannerInfo *root, PlannerInfo *parent_root)
+{
+	const char *child;
+
+	root->robust_block = NULL;
+	root->robust_child_block = NULL;
+	root->robust_nsublinks = 0;
+	root->robust_out_rows = NULL;
+	if (parent_root == NULL)
+		return;
+	child = parent_root->robust_child_block ? parent_root->robust_child_block :
+		"sub";
+	root->robust_block = parent_root->robust_block ?
+		psprintf("%s.%s", parent_root->robust_block, child) : pstrdup(child);
+	parent_root->robust_child_block = NULL;
+}
+
+/*
+ * robust_block_child
+ *		The name of the next query level planned under parent_root: name
+ *		with only letters, digits, "_" and "#" kept ("sub" if none is left).
+ */
+void
+robust_block_child(PlannerInfo *parent_root, const char *name)
+{
+	StringInfoData buf;
+
+	initStringInfo(&buf);
+	for (const char *c = name; c && *c; c++)
+		if ((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
+			(*c >= '0' && *c <= '9') || *c == '_' || *c == '#')
+			appendStringInfoChar(&buf, *c);
+	if (buf.len == 0)
+		appendStringInfoString(&buf, "sub");
+	parent_root->robust_child_block = buf.data;
+}
+
+/* robust_block_child with base relation relid's robust_rel_name */
+void
+robust_block_child_rel(PlannerInfo *parent_root, Index relid)
+{
+	char	   *name = robust_rel_name(parent_root, relid);
+
+	robust_block_child(parent_root, name);
+	pfree(name);
+}
+
+/* The block name of query level root ("main" for the top level) */
+const char *
+robust_block_name(PlannerInfo *root)
+{
+	return root->robust_block ? root->robust_block : "main";
 }
 
 /*

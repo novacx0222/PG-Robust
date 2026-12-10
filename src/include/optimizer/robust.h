@@ -31,6 +31,8 @@ extern PGDLLIMPORT char *robust_envelope_save_file;
 extern PGDLLIMPORT char *robust_envelope_load_file;
 extern PGDLLIMPORT bool robust_debug_dump;
 extern PGDLLIMPORT bool robust_dump_qlets;
+extern PGDLLIMPORT bool robust_block_keys;
+extern PGDLLIMPORT bool robust_block_rows;
 extern PGDLLIMPORT bool robust_search;
 extern PGDLLIMPORT bool robust_envelope;
 extern PGDLLIMPORT bool robust_select_dedup;
@@ -163,6 +165,10 @@ extern void robust_dump_relids(RobustDump *d, const char *key,
 extern Index robust_instance_relid(PlannerInfo *root, Index relid);
 extern char *robust_rel_name(PlannerInfo *root, Index relid);
 extern char *robust_relids_name(PlannerInfo *root, Relids relids);
+extern void robust_block_begin(PlannerInfo *root, PlannerInfo *parent_root);
+extern void robust_block_child(PlannerInfo *parent_root, const char *name);
+extern void robust_block_child_rel(PlannerInfo *parent_root, Index relid);
+extern const char *robust_block_name(PlannerInfo *root);
 extern void robust_dump_end(RobustDump *d);
 extern void robust_json_number(StringInfo buf, double val);
 
