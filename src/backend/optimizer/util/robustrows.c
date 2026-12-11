@@ -276,10 +276,51 @@ make_querylet(PlannerInfo *root, const char *key, const char *fallback,
  *
  * counts the querylet's true rows.  A querylet is logged each time it is
  * looked up; the reader removes duplicates.
+ *
+ * For multi-block queries (src/tools/robdp/case_job/dsb_ep_mb.py) the event
+ * also says
+ *	- "root": which planning of the query level it comes from (the
+ *	  PlannerInfo's address, unique within one statement): a sublink planned
+ *	  twice (an AlternativeSubPlan) has two plannings under one block name,
+ *	  whose relids are the same but whose restrictions differ;
+ *	- per relation: "inst" (robust_rel_name, the draws' instance name, unique
+ *	  within the query level where the alias may not be), "rtekind", and for
+ *	  a CTE scan the CTE's name and levels up, for a subquery its SQL
+ *	  (pg_get_querydef), so that the querylet can be counted over the CTE's or
+ *	  subquery's rows;
+ *	- for a pair, "jointype": the type of the special join one side of
+ *	  which is in its right-hand side and the other in its left (semi, anti,
+ *	  left, full), else "inner", and "rhs": the relation names on that right
+ *	  side.  A semi or anti pair's PostgreSQL selectivity is not the inner
+ *	  join's.
+ * Nothing here changes planning.
  */
+static const char *jointype_name(JoinType jointype);
+
+static const char *
+rtekind_name(RTEKind kind)
+{
+	switch (kind)
+	{
+		case RTE_RELATION:
+			return "relation";
+		case RTE_SUBQUERY:
+			return "subquery";
+		case RTE_CTE:
+			return "cte";
+		case RTE_FUNCTION:
+			return "function";
+		case RTE_VALUES:
+			return "values";
+		default:
+			return "other";
+	}
+}
+
 static void
 dump_qlet(PlannerInfo *root, const char *kind, const char *key,
-		  const char *fallback, double sel_est, Relids rels, List *clauses)
+		  const char *fallback, double sel_est, Relids rels, List *clauses,
+		  Relids arels, Relids brels)
 {
 	PlannedStmt *pstmt = makeNode(PlannedStmt);
 	List	   *names;
@@ -296,6 +337,12 @@ dump_qlet(PlannerInfo *root, const char *kind, const char *key,
 	robust_dump_begin(&d, "qlet");
 	robust_dump_int(&d, "level", root->query_level);
 	robust_dump_str(&d, "block", robust_block_name(root));
+	{
+		char	   *rootid = psprintf("%p", (void *) root);
+
+		robust_dump_str(&d, "root", rootid);
+		pfree(rootid);
+	}
 	robust_dump_str(&d, "kind", kind);
 	robust_dump_str(&d, "key", key);
 	robust_dump_str(&d, "fallback", fallback);
@@ -324,10 +371,68 @@ dump_qlet(PlannerInfo *root, const char *kind, const char *key,
 			appendStringInfoString(&buf, "null");
 		appendStringInfoString(&buf, ",\"tuples\":");
 		robust_json_number(&buf, rel ? rel->tuples : -1.0);
+		{
+			char	   *inst = robust_rel_name(root, r);
+
+			appendStringInfoString(&buf, ",\"inst\":");
+			escape_json(&buf, inst);
+			pfree(inst);
+		}
+		appendStringInfoString(&buf, ",\"rtekind\":");
+		escape_json(&buf, rtekind_name(rte->rtekind));
+		if (rte->rtekind == RTE_CTE)
+		{
+			appendStringInfoString(&buf, ",\"cte\":");
+			escape_json(&buf, rte->ctename);
+			appendStringInfo(&buf, ",\"ctelevelsup\":%u", rte->ctelevelsup);
+		}
+		else if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL)
+		{
+			appendStringInfoString(&buf, ",\"subquery\":");
+			escape_json(&buf, pg_get_querydef(rte->subquery, false));
+		}
 		appendStringInfoChar(&buf, '}');
 	}
 	appendStringInfoChar(&buf, ']');
 	robust_dump_raw(&d, "rels", buf.data);
+
+	/* a pair across a special join: its type and right-hand relations */
+	if (arels != NULL && brels != NULL)
+	{
+		const char *jt = "inner";
+		Relids		rhs = NULL;
+
+		foreach(lc, root->join_info_list)
+		{
+			SpecialJoinInfo *sj = lfirst_node(SpecialJoinInfo, lc);
+
+			if (sj->jointype == JOIN_INNER)
+				continue;
+			if ((bms_is_subset(brels, sj->syn_righthand) &&
+				 bms_is_subset(arels, sj->syn_lefthand)) ||
+				(bms_is_subset(arels, sj->syn_righthand) &&
+				 bms_is_subset(brels, sj->syn_lefthand)))
+			{
+				jt = jointype_name(sj->jointype);
+				rhs = bms_is_subset(brels, sj->syn_righthand) ? brels : arels;
+				break;
+			}
+		}
+		robust_dump_str(&d, "jointype", jt);
+		resetStringInfo(&buf);
+		appendStringInfoChar(&buf, '[');
+		r = -1;
+		while ((r = bms_next_member(rhs, r)) >= 0)
+		{
+			const char *name = list_nth(names, r - 1);
+
+			if (buf.len > 1)
+				appendStringInfoChar(&buf, ',');
+			escape_json(&buf, name ? name : "");
+		}
+		appendStringInfoChar(&buf, ']');
+		robust_dump_raw(&d, "rhs", buf.data);
+	}
 
 	resetStringInfo(&buf);
 	appendStringInfoChar(&buf, '[');
@@ -351,6 +456,33 @@ dump_qlet(PlannerInfo *root, const char *kind, const char *key,
 	(robust_dump_qlets && (root)->robust_pass != ROBUST_PASS_ENVELOPE)
 
 /*
+ * robust_dump_subquery
+ *		The "subq" event (robust_dump_qlets): the SQL of the subquery in FROM
+ *		that relation relid of root reads, as set_subquery_pathlist() plans
+ *		it, i.e. with the outer restrictions it pushed down into the subquery
+ *		(which the relation's own restriction then no longer has).  The qlet
+ *		event's "subquery" is the range-table entry's, before any push-down;
+ *		dsb_ep_mb.py counts a subquery relation's rows with this one.
+ */
+void
+robust_dump_subquery(PlannerInfo *root, Index relid, Query *subquery)
+{
+	RobustDump	d;
+	char	   *rootid;
+
+	if (!dumping_qlets(root))
+		return;
+	rootid = psprintf("%p", (void *) root);
+	robust_dump_begin(&d, "subq");
+	robust_dump_str(&d, "root", rootid);
+	robust_dump_str(&d, "block", robust_block_name(root));
+	robust_dump_int(&d, "relid", relid);
+	robust_dump_str(&d, "sql", pg_get_querydef(subquery, false));
+	robust_dump_end(&d);
+	pfree(rootid);
+}
+
+/*
  * robust_base_querylet
  *		The querylet of the restriction clauses of base relation rel, whose
  *		selectivity PostgreSQL estimates as sel_est; NULL if it has no
@@ -371,7 +503,8 @@ robust_base_querylet(PlannerInfo *root, RelOptInfo *rel, double sel_est)
 	inst = robust_rel_name(root, r);
 	if (dumping_qlets(root))
 		dump_qlet(root, "base", alias, std_alias(alias), sel_est,
-				  bms_make_singleton(rel->relid), rel->baserestrictinfo);
+				  bms_make_singleton(rel->relid), rel->baserestrictinfo,
+				  NULL, NULL);
 	q = make_querylet(root, alias, std_alias(alias), inst, sel_est);
 	pfree(inst);
 	if (q != NULL)
@@ -1048,7 +1181,8 @@ robust_join_querylets_at(PlannerInfo *root, List *clauses, Relids joinrelids)
 		if (dumping_qlets(root))
 			dump_qlet(root, "pair", pair_name(a, b),
 					  (sa && sb) ? pair_name(sa, sb) : NULL, sel,
-					  bms_union(g->arels, g->brels), g->clauses);
+					  bms_union(g->arels, g->brels), g->clauses,
+					  g->arels, g->brels);
 
 		q = make_querylet(root, pair_name(a, b),
 						  (sa && sb) ? pair_name(sa, sb) : NULL,

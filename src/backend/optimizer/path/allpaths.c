@@ -2668,6 +2668,7 @@ set_subquery_pathlist(PlannerInfo *root, RelOptInfo *rel,
 	Assert(root->plan_params == NIL);
 
 	/* Generate a subroot and Paths for the subquery */
+	robust_dump_subquery(root, rel->relid, subquery);	/* RobDP: its SQL */
 	robust_block_child_rel(root, rel->relid);	/* RobDP: its block name */
 	rel->subroot = subquery_planner(root->glob, subquery,
 									root,

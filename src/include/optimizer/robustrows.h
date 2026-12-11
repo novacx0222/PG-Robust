@@ -108,6 +108,8 @@ extern RobustVec *robust_path_rows(const Path *path, const char **source,
 extern RobustQuerylet *robust_base_querylet(PlannerInfo *root,
 											RelOptInfo *rel, double sel_est);
 extern List *robust_join_querylets(PlannerInfo *root, List *clauses);
+extern void robust_dump_subquery(PlannerInfo *root, Index relid,
+								 Query *subquery);
 extern List *robust_join_querylets_at(PlannerInfo *root, List *clauses,
 									  Relids joinrelids);
 extern RobustQuerylet *robust_ec_factor(PlannerInfo *root,
