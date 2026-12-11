@@ -60,7 +60,14 @@ import time
 ROOT = os.environ.get('ROBDP_HOME', os.path.expanduser('~/RobDP'))
 PAR2QO = f'{ROOT}/PG-PAR2QO/code/carver/dsb_cardrange_workload'
 SPJ = ['013', '018', '019', '025', '027', '040', '050', '072', '084', '085', '091', '099', '100']
-MB = ['010', '014', '023', '030', '031', '038', '039', '054', '058', '075', '080', '083', '087', '092', '094']
+# All 22 multi-block templates of DSB's query_templates_pg/multi_block_queries.  MB_PAPER: the 15
+# that appear in the paper's per-block tables (18-20, which omit blocks without improvement).
+# 064's cross_sales block joins 18 relations: the tools set geqo = off, so it is a full DP (the dump
+# plans one 064 query in ~48 s).
+MB = ['001', '010', '014', '023', '030', '031', '032', '038', '039', '054', '058', '059', '064', '065',
+      '069', '075', '080', '081', '083', '087', '092', '094']
+MB_PAPER = ['010', '014', '023', '030', '031', '038', '039', '054', '058', '075', '080', '083', '087', '092',
+            '094']
 MB_DIR = f'{ROOT}/data/dsb/queries-mb'
 MB_TEST, MB_TRAIN = range(0, 200), range(200, 250)
 FINGERPRINT = ("SELECT md5(string_agg(tablename || '.' || attname || ':' || null_frac || ':' || n_distinct || ':' || "
@@ -523,7 +530,7 @@ def main():
     ap.add_argument('--check_n', type=int, default=20, help='check: test queries per template')
     ap.add_argument('--force', action='store_true', help='dump: redo templates already dumped')
     args = ap.parse_args()
-    args.templates = {'spj': SPJ, 'mb': MB, 'all': SPJ + MB}.get(args.templates) or args.templates.split(',')
+    args.templates = {'spj': SPJ, 'mb': MB, 'mb15': MB_PAPER, 'all': SPJ + MB}.get(args.templates) or args.templates.split(',')
     steps = ['stage', 'dump', 'count', 'write'] if args.step == 'all' else [args.step]
     for s in steps:
         print(f'== {s}')

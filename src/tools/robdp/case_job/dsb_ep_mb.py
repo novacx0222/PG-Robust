@@ -1,7 +1,8 @@
 """DSB multi-block error profiles (experiments/dsb/DSB_PLAN.md S5, RUN_M7B.md).
 
 The multi-block counterpart of dsb_ep.py (which stays the tool for the 13 single-block
-templates).  Same steps, same output layout, so m1m3.py --profiles reads both:
+templates), for the 22 multi-block templates (dsb_ep.MB).  Same steps, same output layout,
+so m1m3.py --profiles reads both:
 
     dsb_ep_mb.py stage     copy dsqgen's queries into <out>/queries/<t>-0_gaussian/raw_data/
     dsb_ep_mb.py dump      plan every training query with robust_dump_qlets: its querylets,
@@ -226,6 +227,21 @@ def grouped(frm, name, cols, where):
     return f'SELECT {sel}, count(*) AS n FROM {frm}{w} GROUP BY ' + ', '.join(str(i + 1) for i in range(len(cols)))
 
 
+def columns_of(clauses, name):
+    """The columns of relation name that clauses use ("name.col" references), sorted."""
+    pat = rf'(?<![\w$."]){re.escape(name)}\.("?[A-Za-z_][\w$]*"?)'
+    return sorted(set(re.findall(pat, ' '.join(clauses))))
+
+
+def grouped_as(frm, name, cols, where):
+    """sigma(rel) grouped by cols, with the columns under their own names and the count as
+    robdp_n, to be aliased as the relation itself, so that join clauses apply unchanged."""
+    sel = ', '.join(f'{name}.{c} AS {c}' for c in cols)
+    w = (' WHERE ' + ' AND '.join(where)) if where else ''
+    return (f'SELECT {sel}, count(*) AS robdp_n FROM {frm}{w} GROUP BY '
+            + ', '.join(str(i + 1) for i in range(len(cols))))
+
+
 def qlet_sqls(Q, q, semi):
     """({'all': SQL counting the querylet's rows, 'a'/'b': its sides' rows (pairs),
     'na'/'nb': the sides' unrestricted sizes when not tables}, None) or (None, reason)."""
@@ -267,8 +283,20 @@ def qlet_sqls(Q, q, semi):
         out['all'] = Q.wrap(f'SELECT coalesce(sum(ga.n::numeric * gb.n), 0) FROM ({ga}) ga JOIN ({gb}) gb ON {on}',
                             need_with)
     else:
-        out['all'] = Q.wrap(f'SELECT count(*) FROM {froms[0][0]}, {froms[1][0]} WHERE '
-                            + ' AND '.join(where + q['clauses']), need_with)
+        # any other join clause (<>, ranges, ORs over both sides): the same trick over the columns
+        # the clauses use, sum of count_a(x) * count_b(y) over the pairs (x, y) that satisfy them.
+        # Exact, and never more rows to join than the plain count (064's cd1.ms <> cd2.ms joins
+        # 5 x 5 groups instead of ~1e10 rows).
+        ca, cb = columns_of(q['clauses'], a['name']), columns_of(q['clauses'], b['name'])
+        if ca and cb and a['name'] != b['name']:
+            ga = grouped_as(froms[0][0], a['name'], ca, side_where['a'])
+            gb = grouped_as(froms[1][0], b['name'], cb, side_where['b'])
+            out['all'] = Q.wrap(f'SELECT coalesce(sum({a["name"]}.robdp_n::numeric * {b["name"]}.robdp_n), 0) '
+                                f'FROM ({ga}) AS {a["name"]}, ({gb}) AS {b["name"]} WHERE '
+                                + ' AND '.join(q['clauses']), need_with)
+        else:
+            out['all'] = Q.wrap(f'SELECT count(*) FROM {froms[0][0]}, {froms[1][0]} WHERE '
+                                + ' AND '.join(where + q['clauses']), need_with)
     return out, None
 
 
@@ -518,8 +546,8 @@ def cmd_check(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('step', choices=['stage', 'dump', 'count', 'write', 'all', 'check'])
-    ap.add_argument('--templates', default='mb', help='mb (default: the 15 multi-block templates) or a '
-                    'comma-separated list of them')
+    ap.add_argument('--templates', default='mb', help='mb (default: all 22 multi-block templates), mb15 (the '
+                    "15 in the paper's tables) or a comma-separated list of them")
     ap.add_argument('--semi', choices=['skip', 'inner'], default='skip',
                     help='semi/anti join pairs: skip (default, no point: m = 1) or inner (the inner-join '
                          'ratio, as dsb_ep.py)')
@@ -538,7 +566,7 @@ def main():
     ap.add_argument('--force', action='store_true', help='dump: redo templates already dumped')
     args = ap.parse_args()
     args.workload = WORKLOAD
-    args.templates = E.MB if args.templates == 'mb' else args.templates.split(',')
+    args.templates = {'mb': E.MB, 'mb15': E.MB_PAPER}.get(args.templates) or args.templates.split(',')
     bad = [t for t in args.templates if t not in E.MB]
     if bad:
         sys.exit(f'not multi-block templates: {bad} (single-block ones: dsb_ep.py)')

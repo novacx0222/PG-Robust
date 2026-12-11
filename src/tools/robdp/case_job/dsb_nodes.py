@@ -23,7 +23,14 @@ import tempfile
 
 ROOT = os.environ.get('ROBDP_HOME', os.path.expanduser('~/RobDP'))
 SPJ = ['013', '018', '019', '025', '027', '040', '050', '072', '084', '085', '091', '099', '100']
-MB = ['010', '014', '023', '030', '031', '038', '039', '054', '058', '075', '080', '083', '087', '092', '094']
+# All 22 multi-block templates of DSB's query_templates_pg/multi_block_queries.  MB_PAPER: the 15
+# that appear in the paper's per-block tables (18-20, which omit blocks without improvement).
+# 064's cross_sales block joins 18 relations: the tools set geqo = off, so it is a full DP (the dump
+# plans one 064 query in ~48 s).
+MB = ['001', '010', '014', '023', '030', '031', '032', '038', '039', '054', '058', '059', '064', '065',
+      '069', '075', '080', '081', '083', '087', '092', '094']
+MB_PAPER = ['010', '014', '023', '030', '031', '038', '039', '054', '058', '075', '080', '083', '087', '092',
+            '094']
 ROBUST = """SET enable_rows_dist = on; SET error_sample_count = 20; SET error_bin_count = 1;
 SET error_sample_seed = 42; SET error_sample_kde_bandwidth = 0; SET robust_search = on;
 SET robust_select = on; SET robust_final_path_limit = 1; SET robust_dominance = off;
