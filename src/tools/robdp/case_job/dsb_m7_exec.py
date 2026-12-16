@@ -9,7 +9,8 @@ conf, as plan_collect.py), and for every query, member by member (m0's PostgreSQ
 robust settings on the same binary, then each --configs tag with exactly plan_collect.py's SETs):
 --warmup EXPLAIN ANALYZE runs, then --repeat timed ones; exec_ms = their median.  Each run's plan shape
 is compared with the one in EXP/plans/<mode>/hints.jsonl (shape_ok): the plan executed is the plan
-collected.  Results: EXP/exec_native.jsonl, one line per query (a rerun skips the queries done).
+collected.  Results: EXP/exec_native.jsonl for m7, EXP/exec_native.<mode>.jsonl for another mode (m7b:
+run this once per mode), one line per query (a rerun skips the queries done).
 
 The m0 plans come from the same binary with robust planning off.  That is PostgreSQL's planner only
 when the binary's planner without enable_rows_dist is stock (true for m7: its pg plans = m0's).
@@ -20,12 +21,20 @@ import statistics
 import sys
 import time
 
-sys.path.insert(0, os.path.expanduser('~/RobDP/PG-Robust-v2-tie/src/tools/robdp/case_job'))
+# This directory's harness (plan_collect.py, gen_plans.py, bench.py, ... as PG-Robust-v2-tie's, and m1m3.py
+# with mode m7b), not v2-tie's, which has no m7b.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import argparse  # noqa: E402
 
 import bench  # noqa: E402
 import gen_plans  # noqa: E402
 import plan_hints  # noqa: E402
+
+
+def exec_path(exp, mode):
+    """EXP/exec_native.jsonl for m7 (as before), EXP/exec_native.<mode>.jsonl for another mode (m7b), so that
+    m7 and m7b of one experiment (one set of m0 plans) keep their own results"""
+    return f'{exp}/exec_native.jsonl' if mode == 'm7' else f'{exp}/exec_native.{mode}.jsonl'
 
 
 def main():
@@ -41,7 +50,7 @@ def main():
     collected = {'pg': plan_hints.load_last(f'{exp}/plans/m0')}
     collected[mode] = plan_hints.load_last(f'{exp}/plans/{mode}')
     tags = ['pg'] + args.configs.split(',')
-    out = f'{exp}/exec_native.jsonl'
+    out = exec_path(exp, mode)
     done = set()
     if os.path.exists(out):
         done = {json.loads(x)['query'] for x in open(out) if x.strip()}

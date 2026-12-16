@@ -51,9 +51,13 @@ What is new for multi-block queries:
    - a pair whose side's restriction is not countable;
    - a CTE defined below the top level (DSB has none).
 6. Key collisions.  The profile key is the alias; a query level can hold several
-   relations with one alias (an IN subquery pulled up next to a table of the same name:
-   058/083 date_dim and date_dim_1).  Their points share the key's file (m2 looks them up
+   relations with one alias (subqueries pulled up next to a table of the same name: 059's
+   store and d of its two wss scans, 069's three date_dim, 083's date_dim=date_dim pairs).  Their points share the key's file (m2 looks them up
    under one key); the manifest lists such keys under "inst_collisions".
+7. Non-equality join clauses (<>, ranges, ORs over both sides) are counted grouped as well
+   (grouped_as): exact, and fast where a plain count is not (064's cd1.ms <> cd2.ms pair).
+8. 064 is slow to plan (18 relations in its cross_sales block, full DP with geqo = off): the
+   dump takes ~48 s a query, m7/m7b planning ~60 s against stock's ~2 s.  See dsb_ep.MB.
 """
 import argparse
 import concurrent.futures as cf

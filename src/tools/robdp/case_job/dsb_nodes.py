@@ -25,8 +25,15 @@ ROOT = os.environ.get('ROBDP_HOME', os.path.expanduser('~/RobDP'))
 SPJ = ['013', '018', '019', '025', '027', '040', '050', '072', '084', '085', '091', '099', '100']
 # All 22 multi-block templates of DSB's query_templates_pg/multi_block_queries.  MB_PAPER: the 15
 # that appear in the paper's per-block tables (18-20, which omit blocks without improvement).
-# 064's cross_sales block joins 18 relations: the tools set geqo = off, so it is a full DP (the dump
-# plans one 064 query in ~48 s).
+# Per-template notes (experiments/dsb/RUN_M7B.md, "多块实验前必读"):
+# - 064 IS SLOW TO PLAN.  Its cross_sales CTE joins 18 relations in one block.  With geqo = off (as all
+#   these tools and m1m3.py set) PostgreSQL and RobDP run a full DP over them: stock plans one 064 query
+#   in ~2 s, m7/m7b (ep, 20 samples, 2 bins) in ~60 s, the qlet dump in ~48 s (backend ~750 MB).
+#   statement_timeout includes planning.  Turning geqo on is no way out: GEQO then plans that block and
+#   RobDP's join search does not run.
+# - 081: only 95 of its 200 test queries are distinct and not training queries (42 distinct of 50
+#   training).  plan_collect.py (the DSB experiments) keeps them all; m1m3.py would skip the others.
+# - 039: the second sub-template (39b) only, as the paper.
 MB = ['001', '010', '014', '023', '030', '031', '032', '038', '039', '054', '058', '059', '064', '065',
       '069', '075', '080', '081', '083', '087', '092', '094']
 MB_PAPER = ['010', '014', '023', '030', '031', '038', '039', '054', '058', '075', '080', '083', '087', '092',

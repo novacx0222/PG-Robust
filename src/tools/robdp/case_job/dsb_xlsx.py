@@ -31,7 +31,7 @@ import statistics
 import sys
 import zipfile
 
-M7_HARNESS = os.path.expanduser('~/RobDP/PG-Robust-v2-tie/src/tools/robdp/case_job')
+M7_HARNESS = os.path.dirname(os.path.abspath(__file__))   # this directory's harness (as v2-tie's, plus m7b)
 sys.path.insert(0, M7_HARNESS)
 import paper_xlsx  # noqa: E402
 import plan_hints  # noqa: E402

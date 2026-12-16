@@ -28,7 +28,7 @@ import statistics as st
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-M7_HARNESS = os.path.expanduser('~/RobDP/PG-Robust-v2-tie/src/tools/robdp/case_job')
+M7_HARNESS = os.path.dirname(os.path.abspath(__file__))   # this directory's harness (as v2-tie's, plus m7b)
 
 
 def load(exp, mode):
@@ -68,7 +68,8 @@ def main():
                 opx[r['query']] = {'op': r.get('op')}
         members.append(('OP', opx, 'op'))
     native = {}
-    nf = f'{args.exp}/exec_native.jsonl'
+    # dsb_m7_exec.py's results of this mode: exec_native.jsonl (m7), exec_native.<mode>.jsonl (m7b)
+    nf = f'{args.exp}/exec_native.jsonl' if args.mode == 'm7' else f'{args.exp}/exec_native.{args.mode}.jsonl'
     if os.path.exists(nf):
         for line in open(nf):
             if line.strip():

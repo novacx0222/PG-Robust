@@ -22,7 +22,9 @@ import statistics
 import sys
 import time
 
-sys.path.insert(0, os.path.expanduser('~/RobDP/PG-Robust-v2-tie/src/tools/robdp/case_job'))
+# This directory's harness (plan_collect.py, gen_plans.py, bench.py, ... as PG-Robust-v2-tie's, and m1m3.py
+# with mode m7b), not v2-tie's, which has no m7b.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench  # noqa: E402
 import gen_plans  # noqa: E402
 import plan_hints  # noqa: E402
