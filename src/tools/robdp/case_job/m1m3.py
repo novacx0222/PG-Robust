@@ -113,7 +113,18 @@ PAPER = ','.join([t for _m in PAPER_MAIN for t in
 # mode whose own baselines those are (m7: its ties are not m5's)
 PAPER_ALL = ','.join([t for _m in PAPER_MAIN for t in
                       [_m, f'{_m}_off'] + [f'{_m}_8{_d}{x}' for _d in PAPER_DV for x in ('', '_off')]])
-CONFIG_SETS = {'grid': GRID, 'paper': PAPER, 'paper_all': PAPER_ALL}
+# The K sweep (the paper's Fig. 4 axis, revision 2026-12): <m>_<K><d>[_off] = the best path by <m> plus K more by
+# <d>, for K = 1, 2, 4 (K = 8 is the paper grid's <m>_8<d>).  --configs ksweep: each main objective diversified by
+# itself (ec, ep, eps, qp; switch on), 12 tags; ksweep_off: the same with the switch off.
+SWEEP_K = (1, 2, 4)
+for _m, _o in PAPER_MAIN.items():
+    for _d, _s in PAPER_DV.items():
+        for _k in SWEEP_K:
+            CONFIGS[f'{_m}_{_k}{_d}'] = CONFIGS[f'{_m}_{_k}{_d}_off'] = (_o, _s, _k, 1)
+            TAG_GUCS[f'{_m}_{_k}{_d}_off'] = {'robust_keep_features': 'off'}
+KSWEEP = ','.join(f'{_m}_{_k}{_m}' for _m in ('ec', 'ep', 'eps', 'qp') for _k in SWEEP_K)
+KSWEEP_OFF = ','.join(f'{t}_off' for t in KSWEEP.split(','))
+CONFIG_SETS = {'grid': GRID, 'paper': PAPER, 'paper_all': PAPER_ALL, 'ksweep': KSWEEP, 'ksweep_off': KSWEEP_OFF}
 
 
 def norm(sql):
