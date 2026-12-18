@@ -1,10 +1,10 @@
 #!/bin/bash
-# Rebuild install/m1 (PG-Robust, robdp/m1) and install/m4 (PG-Robust-v2, robdp/m2) on the server
+# Rebuild install/m1 (PG-Robust, branch old) and install/m4 (PG-Robust-v2, branch robdp) on the server
 # from the pulled sources, in fresh out-of-tree build directories with --enable-depend (header changes,
 # e.g. m1's Path.score_obj, rebuild every object that uses them).
 #   bash build_m1_m4.sh [ROBDP_HOME (default /home/ubuntu/robdp)] [JOBS (default 4)] [TARGETS (default "m1 m4")]
 # TARGETS: install names; m1 builds PG-Robust, m3 ... m7 build PG-Robust-v2 at its checked-out commit
-# (e.g. "m5" after pulling robdp/m2 at tag robdp-m5 or later: install/m4 keeps m4; "m6" for robust_keep_features:
+# (e.g. "m5" after pulling robdp at tag robdp-m5 or later: install/m4 keeps m4; "m6" for robust_keep_features:
 # install/m5 keeps m5, whose binary md5 the saved envelopes are checked against; "m7" at tag robdp-m7).
 # The server on PGDATA must be stopped first: make install replaces the binaries it runs.
 set -euo pipefail

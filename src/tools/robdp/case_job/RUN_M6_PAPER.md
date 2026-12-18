@@ -85,7 +85,7 @@ COMMON=(--conf /home/ubuntu/experiments/plans-1128/conf/postgresql.paper.conf --
 1. **Code and the m6 build.** This writes install/m6 only; install/m5 must stay as it is, because the envelope check compares its md5.
 
    ```bash
-   (cd /home/ubuntu/robdp/PG-Robust-v2 && git fetch && git checkout robdp/m2 && git pull --ff-only && git log --oneline -1)
+   (cd /home/ubuntu/robdp/PG-Robust-v2 && git fetch && git checkout robdp && git pull --ff-only && git log --oneline -1)
    bash ../server/build_m1_m4.sh /home/ubuntu/robdp 4 m6
    strings /home/ubuntu/robdp/install/m6/bin/postgres | grep -c robust_keep_features    # > 0
    python3 -c "import json,hashlib; m=json.load(open('$OLD/envelopes/m5/meta.json'))['fingerprint']['postgres_md5']; print('install/m5 unchanged:', m == hashlib.md5(open('/home/ubuntu/robdp/install/m5/bin/postgres','rb').read()).hexdigest())"
