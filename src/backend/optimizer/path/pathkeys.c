@@ -1946,13 +1946,7 @@ truncate_useless_pathkeys(PlannerInfo *root,
 						  RelOptInfo *rel,
 						  List *pathkeys)
 {
-	int			nuseful;
-	int			nuseful2;
-
-	nuseful = pathkeys_useful_for_merging(root, rel, pathkeys);
-	nuseful2 = pathkeys_useful_for_ordering(root, pathkeys);
-	if (nuseful2 > nuseful)
-		nuseful = nuseful2;
+	int			nuseful = pathkeys_useful_count(root, rel, pathkeys);
 
 	/*
 	 * Note: not safe to modify input list destructively, but we can avoid
@@ -1964,6 +1958,24 @@ truncate_useless_pathkeys(PlannerInfo *root,
 		return pathkeys;
 	else
 		return list_copy_head(pathkeys, nuseful);
+}
+
+/*
+ * pathkeys_useful_count
+ *		The number of leading pathkeys truncate_useless_pathkeys() keeps
+ *		(RobDP: joinpath.c's robust_replay_memo keeps it from round to round)
+ */
+int
+pathkeys_useful_count(PlannerInfo *root, RelOptInfo *rel, List *pathkeys)
+{
+	int			nuseful;
+	int			nuseful2;
+
+	nuseful = pathkeys_useful_for_merging(root, rel, pathkeys);
+	nuseful2 = pathkeys_useful_for_ordering(root, pathkeys);
+	if (nuseful2 > nuseful)
+		nuseful = nuseful2;
+	return nuseful;
 }
 
 /*

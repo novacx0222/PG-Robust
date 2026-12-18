@@ -37,6 +37,7 @@
 #include "optimizer/paths.h"
 #include "optimizer/robust.h"
 #include "optimizer/robustcost.h"
+#include "optimizer/robustsearch.h"
 #include "optimizer/robustrows.h"
 #include "utils/hsearch.h"
 #include "utils/json.h"
@@ -82,7 +83,25 @@ typedef struct JoinContext
 	SemiAntiJoinFactors *sf;	/* per scenario, NULL until computed */
 	bool		sf_frozen;		/* the replay did not reproduce semifactors */
 	List	   *pair_qs;		/* PairQuerylets */
+	struct JcxCacheEntry *cache;	/* robust_cost_replay_begin, or NULL */
 } JoinContext;
+
+/*
+ * robust_round_order = replay: what a join context computes that depends
+ * only on the pair, kept from one round to the next (robust_cost_replay_begin)
+ * in the list of the pair's RobustJoinEvent, one entry per call of
+ * add_paths_to_joinrel (outer and inner relation, join type).
+ */
+typedef struct JcxCacheEntry
+{
+	RelOptInfo *outerrel;
+	RelOptInfo *innerrel;
+	JoinType	jointype;
+	List	   *pair_qs;		/* PairQuerylets, as JoinContext's */
+	bool		have_semi;		/* semi_qs and semi_m are set */
+	List	   *semi_qs;		/* compute_semifactors' querylets */
+	RobustVec  *semi_m;			/* and its multipliers */
+} JcxCacheEntry;
 
 /* The querylets of a join of input paths parameterized by oreq and ireq */
 typedef struct PairQuerylets
@@ -130,6 +149,7 @@ typedef struct CostState
 	int			round_flips;	/* projected merge joins whose
 								 * materialize_inner the replay would not
 								 * choose (robust_debug_check_costs) */
+	MemoryContext jcx_cache_cxt;	/* during a replay: JcxCacheEntry's */
 } CostState;
 
 static CostState *st = NULL;
@@ -323,6 +343,38 @@ robust_cost_join_context(PlannerInfo *root, RelOptInfo *joinrel,
 	jcx.has_semi = jointype == JOIN_SEMI || jointype == JOIN_ANTI || inner_unique;
 	if (jcx.has_semi)
 		jcx.semifactors = *semifactors;
+	if (st->jcx_cache_cxt != NULL)
+	{
+		List	  **list = robust_search_join_cache(root, joinrel, restrictlist);
+		ListCell   *lc;
+
+		if (list != NULL)
+		{
+			foreach(lc, *list)
+			{
+				JcxCacheEntry *e = (JcxCacheEntry *) lfirst(lc);
+
+				if (e->outerrel == outerrel && e->innerrel == innerrel &&
+					e->jointype == jointype)
+				{
+					jcx.cache = e;
+					break;
+				}
+			}
+			if (jcx.cache == NULL)
+			{
+				MemoryContext oldcxt = MemoryContextSwitchTo(st->jcx_cache_cxt);
+
+				jcx.cache = palloc0(sizeof(JcxCacheEntry));
+				jcx.cache->outerrel = outerrel;
+				jcx.cache->innerrel = innerrel;
+				jcx.cache->jointype = jointype;
+				*list = lappend(*list, jcx.cache);
+				MemoryContextSwitchTo(oldcxt);
+			}
+			jcx.pair_qs = jcx.cache->pair_qs;
+		}
+	}
 
 	if (jcx.has_semi && robust_project_s >= 0 && st->varies)
 	{
@@ -491,6 +543,37 @@ robust_cost_search_restore(void *save)
 		hash_destroy(st->bucket_cache);
 		st->bucket_cache = NULL;
 	}
+}
+
+/*
+ * robust_cost_replay_begin
+ *		robust_round_order = replay: rounds 1 .. N-1 join the pairs of round
+ *		0 on its relations and restrictlists, so a join context's querylets
+ *		(join_path_querylets, compute_semifactors), which depend only on the
+ *		pair, its join type and the parameterizations, are computed in the
+ *		first round that needs them and kept, in 'cxt', until
+ *		robust_cost_replay_end.  (The querylets themselves are drawn once
+ *		per query level, make_querylet; what is kept is the lookup.  It
+ *		reads the RestrictInfos' cached inner-join selectivities, which do
+ *		not depend on the scenario.)
+ */
+void
+robust_cost_replay_begin(MemoryContext cxt)
+{
+	if (st == NULL)
+		return;
+	st->jcx_cache_cxt = cxt;
+}
+
+/* The replay is done; the cache goes with the memory it was given */
+void
+robust_cost_replay_end(void)
+{
+	if (st == NULL)
+		return;
+	st->jcx_cache_cxt = NULL;
+	jcx.cache = NULL;
+	jcx.valid = false;
 }
 
 /* How the envelope pass's paths were costed: counts by RobustCostStatus */
@@ -1534,23 +1617,35 @@ join_path_querylets(PlannerInfo *root, JoinPath *jp, SpecialJoinInfo *sjinfo)
 	}
 
 	{
-		Relids		num[3] = {bms_union(jp->path.parent->relids, req), oreq, ireq};
-		Relids		den[3] = {req,
-			bms_union(jp->outerjoinpath->parent->relids, oreq),
-		bms_union(jp->innerjoinpath->parent->relids, ireq)};
-		List	   *qs = robust_join_querylets_ec(root, jp->path.parent, sjinfo,
-												  jp->joinrestrictinfo,
-												  num, 3, den, 3);
+		bool		keep = jp->joinrestrictinfo == jcx.restrictlist;
+		MemoryContext oldcxt = CurrentMemoryContext;
+		Relids		num[3];
+		Relids		den[3];
+		List	   *qs;
 
-		if (jp->joinrestrictinfo == jcx.restrictlist)
+		/* kept for the later rounds of a replay: in the cache's memory */
+		if (keep && jcx.cache != NULL)
+			MemoryContextSwitchTo(st->jcx_cache_cxt);
+		num[0] = bms_union(jp->path.parent->relids, req);
+		num[1] = oreq;
+		num[2] = ireq;
+		den[0] = req;
+		den[1] = bms_union(jp->outerjoinpath->parent->relids, oreq);
+		den[2] = bms_union(jp->innerjoinpath->parent->relids, ireq);
+		qs = robust_join_querylets_ec(root, jp->path.parent, sjinfo,
+									  jp->joinrestrictinfo, num, 3, den, 3);
+		if (keep)
 		{
 			pq = palloc(sizeof(PairQuerylets));
-			pq->oreq = oreq;
-			pq->ireq = ireq;
-			pq->req = req;
+			pq->oreq = bms_copy(oreq);
+			pq->ireq = bms_copy(ireq);
+			pq->req = bms_copy(req);
 			pq->qs = qs;
 			jcx.pair_qs = lappend(jcx.pair_qs, pq);
+			if (jcx.cache != NULL)
+				jcx.cache->pair_qs = jcx.pair_qs;
 		}
+		MemoryContextSwitchTo(oldcxt);
 		return qs;
 	}
 }
@@ -1676,21 +1771,41 @@ compute_semifactors(void)
 	for (int s = 0; s < N; s++)
 		jcx.sf[s] = jcx.semifactors;
 
-	qs = robust_join_querylets_ec(root, jcx.joinrel, jcx.sjinfo,
-								  jcx.restrictlist, &num, 1, den, 2);
-	m = robust_vec_make(N);
-	for (int s = 0; s < N; s++)
+	if (jcx.cache != NULL && jcx.cache->have_semi)
 	{
-		double		f = 1.0;
+		/* a later round of a replay */
+		qs = jcx.cache->semi_qs;
+		m = jcx.cache->semi_m;
+	}
+	else
+	{
+		MemoryContext oldcxt = CurrentMemoryContext;
 
-		foreach(lc, qs)
+		if (jcx.cache != NULL)
+			MemoryContextSwitchTo(st->jcx_cache_cxt);
+		qs = robust_join_querylets_ec(root, jcx.joinrel, jcx.sjinfo,
+									  jcx.restrictlist, &num, 1, den, 2);
+		m = robust_vec_make(N);
+		for (int s = 0; s < N; s++)
 		{
-			RobustQuerylet *q = (RobustQuerylet *) lfirst(lc);
+			double		f = 1.0;
 
-			if (!q->pushed)
-				f = f * q->mult->v[s];
+			foreach(lc, qs)
+			{
+				RobustQuerylet *q = (RobustQuerylet *) lfirst(lc);
+
+				if (!q->pushed)
+					f = f * q->mult->v[s];
+			}
+			m->v[s] = f;
 		}
-		m->v[s] = f;
+		MemoryContextSwitchTo(oldcxt);
+		if (jcx.cache != NULL)
+		{
+			jcx.cache->semi_qs = qs;
+			jcx.cache->semi_m = m;
+			jcx.cache->have_semi = true;
+		}
 	}
 	add_base_rels(&sl, root);
 	add_rel(&sl, jcx.outerrel);

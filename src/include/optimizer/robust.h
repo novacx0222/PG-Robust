@@ -30,6 +30,7 @@ extern PGDLLIMPORT char *score_filename;
 extern PGDLLIMPORT char *robust_envelope_save_file;
 extern PGDLLIMPORT char *robust_envelope_load_file;
 extern PGDLLIMPORT bool robust_debug_dump;
+extern PGDLLIMPORT bool robust_dump_qlets;
 extern PGDLLIMPORT bool robust_search;
 extern PGDLLIMPORT bool robust_envelope;
 extern PGDLLIMPORT bool robust_select_dedup;
@@ -44,6 +45,9 @@ extern PGDLLIMPORT bool robust_dominance;
 extern PGDLLIMPORT bool robust_keep_features;
 extern PGDLLIMPORT int robust_join_pairing;
 extern PGDLLIMPORT int robust_ppi_anchor;
+extern PGDLLIMPORT int robust_round_order;
+extern PGDLLIMPORT bool robust_debug_check_rounds;
+extern PGDLLIMPORT bool robust_replay_memo;
 extern PGDLLIMPORT int add_path_limit;
 extern PGDLLIMPORT int retain_path_limit;
 extern PGDLLIMPORT int robust_final_path_limit;
@@ -80,6 +84,22 @@ typedef enum RobustPpiAnchor
 	ROBUST_PPI_JOIN,			/* the querylet's own (join) estimate */
 	ROBUST_PPI_POINT,			/* none: ppi rows at the point, as in v20 */
 } RobustPpiAnchor;
+
+/*
+ * robust_round_order: how the envelope pass runs its N plain dynamic
+ * programs, one per scenario (robust_join_search in allpaths.c).  Every
+ * order must give the same envelope C*(U, s), bit for bit;
+ * robust_debug_check_rounds runs the rounds after the chosen order and
+ * compares the two.
+ */
+typedef enum RobustRoundOrder
+{
+	ROBUST_ROUND_ORDER_ROUNDS,	/* a whole search per scenario (s, level, rel) */
+	ROBUST_ROUND_ORDER_REVERSE, /* the same, scenarios N-1 .. 0: a test that
+								 * no round depends on those before it */
+	ROBUST_ROUND_ORDER_REPLAY,	/* round 0 records its join pairs, rounds
+								 * 1 .. N-1 run them on its relations */
+} RobustRoundOrder;
 
 /*
  * The objectives and diversification functions, v20's numbering

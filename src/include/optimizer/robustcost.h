@@ -232,6 +232,8 @@ extern void robust_cost_search_restore(void *save);
 extern const int *robust_cost_round_counts(void);
 extern int	robust_cost_round_flips(void);
 extern void robust_cost_round_project(int s);
+extern void robust_cost_replay_begin(MemoryContext cxt);
+extern void robust_cost_replay_end(void);
 extern bool robust_cost_scores_active(void);
 extern bool robust_cost_collect(void);
 

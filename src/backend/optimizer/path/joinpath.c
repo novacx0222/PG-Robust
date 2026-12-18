@@ -27,6 +27,7 @@
 #include "optimizer/restrictinfo.h"
 #include "optimizer/robust.h"
 #include "optimizer/robustcost.h"
+#include "optimizer/robustsearch.h"
 #include "optimizer/robustselect.h"
 #include "utils/typcache.h"
 
@@ -87,6 +88,503 @@ robust_partial_paths(PlannerInfo *root, RelOptInfo *rel)
 	if (!robust_select_retained(root))
 		return list_make1(linitial(rel->partial_pathlist));
 	return rel->partial_pathlist;
+}
+
+/*
+ * RobDP: robust_replay_memo.
+ *
+ * In a replay (robust_round_order = replay) the same add_paths_to_joinrel()
+ * call -- the pair being joined (its RobustJoinEvent), the outer and inner
+ * sides, the join type -- runs once in every envelope round.  Part of the
+ * enumeration depends only on that call and on the sort orders of the outer
+ * paths, never on the round's scenario: the merge join clauses and inner
+ * sort orders that go with an outer sort order, sort_inner_and_outer's sort
+ * orders, the useful prefix of an outer sort order (build_join_pathkeys),
+ * the inner uniqueness.  Those are pure functions of the pair's clauses,
+ * canonical pathkeys and equivalence classes, of the relations' joininfo,
+ * of query_pathkeys and of the outer_is_left flags the call's
+ * select_mergejoin_clauses() has just set, all the same in every round; so
+ * the first round that needs one computes it, in the pairs' memory, and
+ * the later rounds take it.  Each is computed at the point where the plain
+ * code computes it, so what it creates the first time (canonical pathkeys,
+ * the merge clauses' canonical eclasses) is created at the same moment;
+ * later calls of those functions would only find what exists.  The lists
+ * kept are shared by the paths of later rounds; no one changes them
+ * (generate_mergejoin_paths truncates a copy).
+ *
+ * Within one round, the cheapest path of an inner relation for a prefix of
+ * an inner sort order (get_cheapest_path_for_pathkeys) is also kept, for
+ * every call that asks: in the one RobustMemoInner the replay has for that
+ * relation and sort order (robust_search_memo_state).  An input relation is
+ * of a lower level, finished (set_cheapest) before this level began, so its
+ * pathlist does not change for the rest of the round.
+ *
+ * robust_debug_check_rounds computes every kept answer afresh as well and
+ * errors if the two differ.
+ */
+typedef struct RobustMemoPathkeys
+{
+	int			nuseful;		/* pathkeys_useful_count, -1 not yet */
+	bool		have_merge;
+	bool		have_inner;
+	List	   *mergeclauses;	/* find_mergeclauses_for_outer_pathkeys */
+	List	   *innersortkeys;	/* make_inner_pathkeys_for_merge */
+	int			ntrim;			/* length of innersortkeys */
+	List	  **trimmed;		/* trim_mergeclauses_for_inner_pathkeys by
+								 * sortkeycnt, NIL not yet */
+	struct RobustMemoInner **inner; /* the first k keys of innersortkeys,
+									 * k = 1 .. ntrim, as the inner
+									 * relation's sort order */
+	int			npk;
+	PathKey    *pk[FLEXIBLE_ARRAY_MEMBER];	/* the outer sort order, the key */
+} RobustMemoPathkeys;
+
+/*
+ * A sort order of an inner relation, one per relation and content in the
+ * replay: the cheapest paths of the relation for it in the current round
+ */
+typedef struct RobustMemoInner
+{
+	uint64		round;			/* the round cheap[] is of */
+	Path	   *cheap[4];		/* [MEMO_CHEAP(crit, par)]: NULL not yet,
+								 * memo_no_path none */
+	int			npk;
+	PathKey    *pk[FLEXIBLE_ARRAY_MEMBER];
+} RobustMemoInner;
+
+#define MEMO_CHEAP(crit, par) \
+	(((crit) == TOTAL_COST ? 2 : 0) + ((par) ? 1 : 0))
+
+/* the replay's RobustMemoInners (robust_search_memo_state), by relation and
+ * a hash of the sort order */
+typedef struct RobustMemoInnerKey
+{
+	RelOptInfo *rel;
+	uint64		hash;
+} RobustMemoInnerKey;
+
+typedef struct RobustMemoInnerEntry
+{
+	RobustMemoInnerKey key;
+	List	   *inners;			/* RobustMemoInner */
+} RobustMemoInnerEntry;
+
+/* a cheap[] entry for "there is no such path" */
+static char memo_no_path_marker;
+#define memo_no_path ((Path *) &memo_no_path_marker)
+
+typedef struct RobustMemoSort
+{
+	List	   *outerkeys;
+	List	   *mergeclauses;
+	List	   *innerkeys;
+	List	   *merge_pathkeys;
+} RobustMemoSort;
+
+typedef struct RobustJoinMemo
+{
+	RelOptInfo *outerrel;		/* the key, with the pair and jointype */
+	RelOptInfo *innerrel;
+	JoinType	jointype;
+	MemoryContext cxt;			/* the pairs' memory */
+	bool		have_unique;
+	bool		inner_unique;
+	bool		have_sort;		/* sort_inner_and_outer's orders */
+	int			nsort;
+	RobustMemoSort *sort;
+	int			npkeys;			/* the outer sort orders seen */
+	int			maxpkeys;
+	int			last;			/* the one found last */
+	RobustMemoPathkeys **pkeys;
+} RobustJoinMemo;
+
+/* The call's memo entry, or NULL outside a replay or with the memo off */
+static RobustJoinMemo *
+robust_join_memo(PlannerInfo *root, RelOptInfo *joinrel, RelOptInfo *outerrel,
+				 RelOptInfo *innerrel, JoinType jointype, List *restrictlist)
+{
+	List	  **cache;
+	MemoryContext cxt;
+	MemoryContext old;
+	RobustJoinMemo *m;
+	ListCell   *lc;
+
+	if (!robust_replay_memo || root->robust_pass != ROBUST_PASS_ENVELOPE)
+		return NULL;
+	cache = robust_search_enum_cache(root, joinrel, restrictlist, &cxt);
+	if (cache == NULL)
+		return NULL;
+	foreach(lc, *cache)
+	{
+		m = (RobustJoinMemo *) lfirst(lc);
+		if (m->outerrel == outerrel && m->innerrel == innerrel &&
+			m->jointype == jointype)
+			return m;
+	}
+	m = MemoryContextAllocZero(cxt, sizeof(RobustJoinMemo));
+	m->outerrel = outerrel;
+	m->innerrel = innerrel;
+	m->jointype = jointype;
+	m->cxt = cxt;
+	old = MemoryContextSwitchTo(cxt);
+	*cache = lappend(*cache, m);
+	MemoryContextSwitchTo(old);
+	return m;
+}
+
+/* Is pathkeys the sort order pk[0 .. npk - 1]? */
+static inline bool
+memo_same_keys(int npk, PathKey *const *pk, const List *pathkeys)
+{
+	if (pathkeys == NIL)
+		return npk == 0;
+	if (pathkeys->length != npk)
+		return false;
+	for (int i = 0; i < npk; i++)
+		if (pk[i] != (PathKey *) pathkeys->elements[i].ptr_value)
+			return false;
+	return true;
+}
+
+static inline void
+memo_copy_keys(PathKey **pk, const List *pathkeys)
+{
+	for (int i = 0; i < list_length(pathkeys); i++)
+		pk[i] = (PathKey *) pathkeys->elements[i].ptr_value;
+}
+
+/* robust_debug_check_rounds: a kept list against a fresh one */
+static void
+memo_check_list(List *fresh, List *kept, const char *what)
+{
+	ListCell   *a;
+	ListCell   *b;
+
+	if (list_length(fresh) != list_length(kept))
+		elog(ERROR, "RobDP: robust_replay_memo kept %s of length %d, afresh %d",
+			 what, list_length(kept), list_length(fresh));
+	forboth(a, fresh, b, kept)
+	{
+		if (lfirst(a) != lfirst(b))
+			elog(ERROR, "RobDP: robust_replay_memo kept a different %s", what);
+	}
+}
+
+/*
+ * The call's entry for an outer sort order (by content).  The outer paths
+ * come in much the same order in every round, and generate_mergejoin_paths
+ * asks for the order build_join_pathkeys just asked for, so the one found
+ * last and the one after it are tried first.
+ */
+static RobustMemoPathkeys *
+memo_pathkeys(RobustJoinMemo *m, List *pathkeys)
+{
+	RobustMemoPathkeys *e;
+	int			n = m->npkeys;
+	int			npk;
+
+	if (n > 0)
+	{
+		int			i = m->last;
+
+		e = m->pkeys[i];
+		if (memo_same_keys(e->npk, e->pk, pathkeys))
+			return e;
+		if (++i == n)
+			i = 0;
+		e = m->pkeys[i];
+		if (memo_same_keys(e->npk, e->pk, pathkeys))
+		{
+			m->last = i;
+			return e;
+		}
+		for (i = 0; i < n; i++)
+		{
+			e = m->pkeys[i];
+			if (memo_same_keys(e->npk, e->pk, pathkeys))
+			{
+				m->last = i;
+				return e;
+			}
+		}
+	}
+	npk = list_length(pathkeys);
+	e = MemoryContextAllocZero(m->cxt, offsetof(RobustMemoPathkeys, pk) +
+							   sizeof(PathKey *) * npk);
+	e->npk = npk;
+	memo_copy_keys(e->pk, pathkeys);
+	e->nuseful = -1;
+	if (n == m->maxpkeys)
+	{
+		m->maxpkeys = Max(8, 2 * n);
+		if (n == 0)
+			m->pkeys = MemoryContextAlloc(m->cxt, sizeof(RobustMemoPathkeys *) *
+										  m->maxpkeys);
+		else
+			m->pkeys = repalloc(m->pkeys, sizeof(RobustMemoPathkeys *) *
+								m->maxpkeys);
+	}
+	m->pkeys[n] = e;
+	m->npkeys = n + 1;
+	m->last = n;
+	return e;
+}
+
+/*
+ * build_join_pathkeys(), with the useful prefix of the outer sort order
+ * kept: the same result, built as truncate_useless_pathkeys() builds it
+ */
+static List *
+memo_join_pathkeys(PlannerInfo *root, RelOptInfo *joinrel, JoinType jointype,
+				   List *outer_pathkeys, RobustJoinMemo *m)
+{
+	RobustMemoPathkeys *e;
+	int			nuseful;
+
+	if (m == NULL)
+		return build_join_pathkeys(root, joinrel, jointype, outer_pathkeys);
+	if (jointype == JOIN_FULL ||
+		jointype == JOIN_RIGHT ||
+		jointype == JOIN_RIGHT_ANTI)
+		return NIL;
+	if (outer_pathkeys == NIL)
+		return NIL;				/* nothing useful in nothing */
+	e = memo_pathkeys(m, outer_pathkeys);
+	if (e->nuseful < 0)
+		e->nuseful = pathkeys_useful_count(root, joinrel, outer_pathkeys);
+	else if (robust_debug_check_rounds &&
+			 pathkeys_useful_count(root, joinrel, outer_pathkeys) != e->nuseful)
+		elog(ERROR, "RobDP: robust_replay_memo kept a different useful prefix");
+	nuseful = e->nuseful;
+	if (nuseful == 0)
+		return NIL;
+	else if (nuseful == list_length(outer_pathkeys))
+		return outer_pathkeys;
+	else
+		return list_copy_head(outer_pathkeys, nuseful);
+}
+
+/* generate_mergejoin_paths: find_mergeclauses_for_outer_pathkeys, kept */
+static List *
+memo_mergeclauses(PlannerInfo *root, RobustMemoPathkeys *e, RobustJoinMemo *m,
+				  List *outer_pathkeys, List *mergeclause_list)
+{
+	if (e == NULL)
+		return find_mergeclauses_for_outer_pathkeys(root, outer_pathkeys,
+													mergeclause_list);
+	if (!e->have_merge)
+	{
+		MemoryContext old = MemoryContextSwitchTo(m->cxt);
+
+		e->mergeclauses = find_mergeclauses_for_outer_pathkeys(root,
+															   outer_pathkeys,
+															   mergeclause_list);
+		MemoryContextSwitchTo(old);
+		e->have_merge = true;
+	}
+	else if (robust_debug_check_rounds)
+		memo_check_list(find_mergeclauses_for_outer_pathkeys(root,
+															 outer_pathkeys,
+															 mergeclause_list),
+						e->mergeclauses, "merge clause list");
+	return e->mergeclauses;
+}
+
+/*
+ * The replay's RobustMemoInner for rel and the first k keys of sortkeys,
+ * made if new
+ */
+static RobustMemoInner *
+memo_inner(PlannerInfo *root, RobustJoinMemo *m, RelOptInfo *rel,
+		   List *sortkeys, int k)
+{
+	void	  **state = robust_search_memo_state(root);
+	HTAB	   *htab;
+	RobustMemoInnerKey key;
+	RobustMemoInnerEntry *ent;
+	RobustMemoInner *c;
+	ListCell   *lc;
+	MemoryContext old;
+	bool		found;
+	uint64		h = (uint64) k;
+
+	Assert(state != NULL && k > 0 && k <= list_length(sortkeys));
+	htab = (HTAB *) *state;
+	if (htab == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(RobustMemoInnerKey);
+		ctl.entrysize = sizeof(RobustMemoInnerEntry);
+		ctl.hcxt = m->cxt;
+		htab = hash_create("robust_replay_memo inner sort orders", 256, &ctl,
+						   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+		*state = htab;
+	}
+	for (int i = 0; i < k; i++)
+		h ^= (uint64) (uintptr_t) list_nth(sortkeys, i) +
+			UINT64CONST(0x9e3779b97f4a7c15) + (h << 6) + (h >> 2);
+	memset(&key, 0, sizeof(key));
+	key.rel = rel;
+	key.hash = h;
+	ent = (RobustMemoInnerEntry *) hash_search(htab, &key, HASH_ENTER, &found);
+	if (!found)
+		ent->inners = NIL;
+	foreach(lc, ent->inners)
+	{
+		c = (RobustMemoInner *) lfirst(lc);
+		if (c->npk == k)
+		{
+			int			i;
+
+			for (i = 0; i < k; i++)
+				if (c->pk[i] != (PathKey *) list_nth(sortkeys, i))
+					break;
+			if (i == k)
+				return c;
+		}
+	}
+	c = MemoryContextAllocZero(m->cxt, offsetof(RobustMemoInner, pk) +
+							   sizeof(PathKey *) * k);
+	c->npk = k;
+	for (int i = 0; i < k; i++)
+		c->pk[i] = (PathKey *) list_nth(sortkeys, i);
+	old = MemoryContextSwitchTo(m->cxt);
+	ent->inners = lappend(ent->inners, c);
+	MemoryContextSwitchTo(old);
+	return c;
+}
+
+/* generate_mergejoin_paths: make_inner_pathkeys_for_merge, kept */
+static List *
+memo_innersortkeys(PlannerInfo *root, RobustMemoPathkeys *e, RobustJoinMemo *m,
+				   List *mergeclauses, List *outer_pathkeys)
+{
+	if (e == NULL)
+		return make_inner_pathkeys_for_merge(root, mergeclauses,
+											 outer_pathkeys);
+	if (!e->have_inner)
+	{
+		MemoryContext old = MemoryContextSwitchTo(m->cxt);
+
+		e->innersortkeys = make_inner_pathkeys_for_merge(root, mergeclauses,
+														 outer_pathkeys);
+		MemoryContextSwitchTo(old);
+		e->have_inner = true;
+		e->ntrim = list_length(e->innersortkeys);
+		if (e->ntrim > 1)
+			e->trimmed = MemoryContextAllocZero(m->cxt,
+												sizeof(List *) * e->ntrim);
+		if (e->ntrim > 0)
+		{
+			e->inner = MemoryContextAlloc(m->cxt, sizeof(RobustMemoInner *) *
+										  (e->ntrim + 1));
+			e->inner[0] = NULL;
+			for (int k = 1; k <= e->ntrim; k++)
+				e->inner[k] = memo_inner(root, m, m->innerrel,
+										 e->innersortkeys, k);
+		}
+	}
+	else if (robust_debug_check_rounds)
+		memo_check_list(make_inner_pathkeys_for_merge(root, mergeclauses,
+													  outer_pathkeys),
+						e->innersortkeys, "inner sort order");
+	return e->innersortkeys;
+}
+
+/*
+ * generate_mergejoin_paths: trim_mergeclauses_for_inner_pathkeys for the
+ * first sortkeycnt (< all) keys of the inner sort order, kept
+ */
+static List *
+memo_trim(PlannerInfo *root, RobustMemoPathkeys *e, RobustJoinMemo *m,
+		  List *mergeclauses, List *trialsortkeys, int sortkeycnt)
+{
+	if (e == NULL || e->trimmed == NULL || sortkeycnt >= e->ntrim)
+		return trim_mergeclauses_for_inner_pathkeys(root, mergeclauses,
+													trialsortkeys);
+	if (e->trimmed[sortkeycnt] == NIL)
+	{
+		MemoryContext old = MemoryContextSwitchTo(m->cxt);
+
+		e->trimmed[sortkeycnt] =
+			trim_mergeclauses_for_inner_pathkeys(root, mergeclauses,
+												 trialsortkeys);
+		MemoryContextSwitchTo(old);
+	}
+	else if (robust_debug_check_rounds)
+		memo_check_list(trim_mergeclauses_for_inner_pathkeys(root, mergeclauses,
+															 trialsortkeys),
+						e->trimmed[sortkeycnt], "trimmed merge clause list");
+	return e->trimmed[sortkeycnt];
+}
+
+/*
+ * get_cheapest_path_for_pathkeys() on rel's pathlist, with no required
+ * outer rels, for the first k keys of the inner sort order of the call's
+ * outer sort order e, kept for the rest of the round (see above) in the
+ * relation's RobustMemoInner for that sort order
+ */
+static Path *
+memo_cheapest_path(RelOptInfo *rel, List *pathkeys, CostSelector crit,
+				   bool par, RobustJoinMemo *m, RobustMemoPathkeys *e, int k)
+{
+	RobustMemoInner *c;
+	Path	  **slot;
+	Path	   *path;
+
+	if (m == NULL || e == NULL || e->inner == NULL)
+		return get_cheapest_path_for_pathkeys(rel->pathlist, pathkeys, NULL,
+											  crit, par);
+	Assert(rel == m->innerrel && k > 0 && k <= e->ntrim &&
+		   memo_same_keys(e->inner[k]->npk, e->inner[k]->pk, pathkeys));
+	c = e->inner[k];
+	if (c->round != robust_round_serial)
+	{
+		/* (an earlier round's paths went with its memory) */
+		memset(c->cheap, 0, sizeof(c->cheap));
+		c->round = robust_round_serial;
+	}
+	slot = &c->cheap[MEMO_CHEAP(crit, par)];
+	if (*slot != NULL)
+	{
+		path = *slot == memo_no_path ? NULL : *slot;
+		if (robust_debug_check_rounds &&
+			get_cheapest_path_for_pathkeys(rel->pathlist, pathkeys, NULL,
+										   crit, par) != path)
+			elog(ERROR, "RobDP: robust_replay_memo kept a different cheapest path");
+		return path;
+	}
+	path = get_cheapest_path_for_pathkeys(rel->pathlist, pathkeys, NULL,
+										  crit, par);
+	*slot = path != NULL ? path : memo_no_path;
+	return path;
+}
+
+/* innerrel_is_unique() for the call, kept */
+static bool
+memo_inner_unique(PlannerInfo *root, RelOptInfo *joinrel,
+				  RelOptInfo *outerrel, RelOptInfo *innerrel,
+				  JoinType jointype, List *restrictlist, RobustJoinMemo *m)
+{
+	if (m == NULL || !m->have_unique)
+	{
+		bool		u = innerrel_is_unique(root, joinrel->relids,
+										   outerrel->relids, innerrel,
+										   jointype, restrictlist, false);
+
+		if (m != NULL)
+		{
+			m->inner_unique = u;
+			m->have_unique = true;
+		}
+		return u;
+	}
+	if (robust_debug_check_rounds &&
+		innerrel_is_unique(root, joinrel->relids, outerrel->relids, innerrel,
+						   jointype, restrictlist, false) != m->inner_unique)
+		elog(ERROR, "RobDP: robust_replay_memo kept a different inner uniqueness");
+	return m->inner_unique;
 }
 
 static void try_partial_mergejoin_path(PlannerInfo *root,
@@ -197,6 +695,8 @@ add_paths_to_joinrel(PlannerInfo *root,
 	extra.mergeclause_list = NIL;
 	extra.sjinfo = sjinfo;
 	extra.param_source_rels = NULL;
+	extra.robust_memo = robust_join_memo(root, joinrel, outerrel, innerrel,
+										 jointype, restrictlist);
 
 	/*
 	 * See if the inner relation is provably unique for this outer rel.
@@ -229,22 +729,16 @@ add_paths_to_joinrel(PlannerInfo *root,
 											   outerrel->relids);
 			break;
 		case JOIN_UNIQUE_OUTER:
-			extra.inner_unique = innerrel_is_unique(root,
-													joinrel->relids,
-													outerrel->relids,
-													innerrel,
-													JOIN_INNER,
-													restrictlist,
-													false);
+			extra.inner_unique = memo_inner_unique(root, joinrel, outerrel,
+												   innerrel, JOIN_INNER,
+												   restrictlist,
+												   extra.robust_memo);
 			break;
 		default:
-			extra.inner_unique = innerrel_is_unique(root,
-													joinrel->relids,
-													outerrel->relids,
-													innerrel,
-													jointype,
-													restrictlist,
-													false);
+			extra.inner_unique = memo_inner_unique(root, joinrel, outerrel,
+												   innerrel, jointype,
+												   restrictlist,
+												   extra.robust_memo);
 			break;
 	}
 
@@ -1359,6 +1853,45 @@ clause_sides_match_join(RestrictInfo *rinfo, RelOptInfo *outerrel,
 }
 
 /*
+ * robust_debug_check_rounds: sort_inner_and_outer's kept sort orders against
+ * fresh ones
+ */
+static void
+memo_check_sort(PlannerInfo *root, RelOptInfo *joinrel, JoinType jointype,
+				JoinPathExtraData *extra, RobustJoinMemo *m)
+{
+	List	   *all = select_outer_pathkeys_for_merge(root,
+													  extra->mergeclause_list,
+													  joinrel);
+
+	if (list_length(all) != m->nsort)
+		elog(ERROR, "RobDP: robust_replay_memo kept %d merge sort orders, afresh %d",
+			 m->nsort, list_length(all));
+	for (int k = 0; k < m->nsort; k++)
+	{
+		List	   *outerkeys;
+		List	   *mergeclauses;
+		List	   *innerkeys;
+
+		if (k != 0)
+			outerkeys = lcons(list_nth(all, k),
+							  list_delete_nth_cell(list_copy(all), k));
+		else
+			outerkeys = all;
+		memo_check_list(outerkeys, m->sort[k].outerkeys, "outer sort order");
+		mergeclauses = find_mergeclauses_for_outer_pathkeys(root, outerkeys,
+															extra->mergeclause_list);
+		memo_check_list(mergeclauses, m->sort[k].mergeclauses,
+						"merge clause list");
+		innerkeys = make_inner_pathkeys_for_merge(root, mergeclauses,
+												  outerkeys);
+		memo_check_list(innerkeys, m->sort[k].innerkeys, "inner sort order");
+		memo_check_list(build_join_pathkeys(root, joinrel, jointype, outerkeys),
+						m->sort[k].merge_pathkeys, "merge join sort order");
+	}
+}
+
+/*
  * sort_inner_and_outer
  *	  Create mergejoin join paths by explicitly sorting both the outer and
  *	  inner join relations on each available merge ordering.
@@ -1383,8 +1916,10 @@ sort_inner_and_outer(PlannerInfo *root,
 	Path	   *cheapest_partial_outer = NULL;
 	Path	   *cheapest_safe_inner = NULL;
 	List	   *all_pathkeys;
-	ListCell   *l;
 	List	   *outer_paths;	/* RobDP: see robust_extra_paths */
+	RobustJoinMemo *m = extra->robust_memo;
+	bool		kept = m != NULL && m->have_sort;
+	int			nsort;
 	List	   *inner_paths;
 	List	   *partial_outers = NIL;
 	List	   *safe_inners = NIL;
@@ -1510,13 +2045,35 @@ sort_inner_and_outer(PlannerInfo *root,
 	 * some heuristics behind it (see that function), so be sure to try it
 	 * exactly as-is as well as making variants.
 	 */
-	all_pathkeys = select_outer_pathkeys_for_merge(root,
-												   extra->mergeclause_list,
-												   joinrel);
-
-	foreach(l, all_pathkeys)
+	/*
+	 * RobDP: with robust_replay_memo, the sort orders below and what goes
+	 * with them are the call's, the same in every round; the first round to
+	 * get here builds them in the pairs' memory, the others take them.
+	 */
+	if (kept)
 	{
-		PathKey    *front_pathkey = (PathKey *) lfirst(l);
+		nsort = m->nsort;
+		all_pathkeys = NIL;
+		if (robust_debug_check_rounds)
+			memo_check_sort(root, joinrel, jointype, extra, m);
+	}
+	else
+	{
+		MemoryContext old = m != NULL ? MemoryContextSwitchTo(m->cxt) : NULL;
+
+		all_pathkeys = select_outer_pathkeys_for_merge(root,
+													   extra->mergeclause_list,
+													   joinrel);
+		nsort = list_length(all_pathkeys);
+		if (m != NULL)
+		{
+			m->sort = nsort > 0 ? palloc(sizeof(RobustMemoSort) * nsort) : NULL;
+			MemoryContextSwitchTo(old);
+		}
+	}
+
+	for (int k = 0; k < nsort; k++)
+	{
 		List	   *cur_mergeclauses;
 		List	   *outerkeys;
 		List	   *innerkeys;
@@ -1524,31 +2081,52 @@ sort_inner_and_outer(PlannerInfo *root,
 		ListCell   *lo;
 		ListCell   *li;
 
-		/* Make a pathkey list with this guy first */
-		if (l != list_head(all_pathkeys))
-			outerkeys = lcons(front_pathkey,
-							  list_delete_nth_cell(list_copy(all_pathkeys),
-												   foreach_current_index(l)));
+		if (kept)
+		{
+			outerkeys = m->sort[k].outerkeys;
+			cur_mergeclauses = m->sort[k].mergeclauses;
+			innerkeys = m->sort[k].innerkeys;
+			merge_pathkeys = m->sort[k].merge_pathkeys;
+		}
 		else
-			outerkeys = all_pathkeys;	/* no work at first one... */
+		{
+			PathKey    *front_pathkey = (PathKey *) list_nth(all_pathkeys, k);
+			MemoryContext old = m != NULL ? MemoryContextSwitchTo(m->cxt) : NULL;
 
-		/* Sort the mergeclauses into the corresponding ordering */
-		cur_mergeclauses =
-			find_mergeclauses_for_outer_pathkeys(root,
-												 outerkeys,
-												 extra->mergeclause_list);
+			/* Make a pathkey list with this guy first */
+			if (k != 0)
+				outerkeys = lcons(front_pathkey,
+								  list_delete_nth_cell(list_copy(all_pathkeys),
+													   k));
+			else
+				outerkeys = all_pathkeys;	/* no work at first one... */
 
-		/* Should have used them all... */
-		Assert(list_length(cur_mergeclauses) == list_length(extra->mergeclause_list));
+			/* Sort the mergeclauses into the corresponding ordering */
+			cur_mergeclauses =
+				find_mergeclauses_for_outer_pathkeys(root,
+													 outerkeys,
+													 extra->mergeclause_list);
 
-		/* Build sort pathkeys for the inner side */
-		innerkeys = make_inner_pathkeys_for_merge(root,
-												  cur_mergeclauses,
-												  outerkeys);
+			/* Should have used them all... */
+			Assert(list_length(cur_mergeclauses) == list_length(extra->mergeclause_list));
 
-		/* Build pathkeys representing output sort order */
-		merge_pathkeys = build_join_pathkeys(root, joinrel, jointype,
-											 outerkeys);
+			/* Build sort pathkeys for the inner side */
+			innerkeys = make_inner_pathkeys_for_merge(root,
+													  cur_mergeclauses,
+													  outerkeys);
+
+			/* Build pathkeys representing output sort order */
+			merge_pathkeys = build_join_pathkeys(root, joinrel, jointype,
+												 outerkeys);
+			if (m != NULL)
+			{
+				m->sort[k].outerkeys = outerkeys;
+				m->sort[k].mergeclauses = cur_mergeclauses;
+				m->sort[k].innerkeys = innerkeys;
+				m->sort[k].merge_pathkeys = merge_pathkeys;
+				MemoryContextSwitchTo(old);
+			}
+		}
 
 		/*
 		 * And now we can make the path.
@@ -1604,6 +2182,11 @@ sort_inner_and_outer(PlannerInfo *root,
 			}
 		}
 	}
+	if (m != NULL && !kept)
+	{
+		m->nsort = nsort;
+		m->have_sort = true;
+	}
 }
 
 /*
@@ -1640,15 +2223,15 @@ generate_mergejoin_paths(PlannerInfo *root,
 	JoinType	save_jointype = jointype;
 	int			num_sortkeys;
 	int			sortkeycnt;
+	RobustJoinMemo *m = extra->robust_memo;
+	RobustMemoPathkeys *e = m != NULL ? memo_pathkeys(m, outerpath->pathkeys) : NULL;
 
 	if (jointype == JOIN_UNIQUE_OUTER || jointype == JOIN_UNIQUE_INNER)
 		jointype = JOIN_INNER;
 
 	/* Look for useful mergeclauses (if any) */
-	mergeclauses =
-		find_mergeclauses_for_outer_pathkeys(root,
-											 outerpath->pathkeys,
-											 extra->mergeclause_list);
+	mergeclauses = memo_mergeclauses(root, e, m, outerpath->pathkeys,
+									 extra->mergeclause_list);
 
 	/*
 	 * Done with this outer path if no chance for a mergejoin.
@@ -1671,9 +2254,8 @@ generate_mergejoin_paths(PlannerInfo *root,
 		return;
 
 	/* Compute the required ordering of the inner path */
-	innersortkeys = make_inner_pathkeys_for_merge(root,
-												  mergeclauses,
-												  outerpath->pathkeys);
+	innersortkeys = memo_innersortkeys(root, e, m, mergeclauses,
+									   outerpath->pathkeys);
 
 	/*
 	 * Generate a mergejoin on the basis of sorting the cheapest inner. Since
@@ -1756,11 +2338,8 @@ generate_mergejoin_paths(PlannerInfo *root,
 		 * destructively, which is why we made a copy...
 		 */
 		trialsortkeys = list_truncate(trialsortkeys, sortkeycnt);
-		innerpath = get_cheapest_path_for_pathkeys(innerrel->pathlist,
-												   trialsortkeys,
-												   NULL,
-												   TOTAL_COST,
-												   is_partial);
+		innerpath = memo_cheapest_path(innerrel, trialsortkeys, TOTAL_COST,
+									   is_partial, m, e, sortkeycnt);
 		if (innerpath != NULL &&
 			(cheapest_total_inner == NULL ||
 			 compare_path_costs(innerpath, cheapest_total_inner,
@@ -1770,10 +2349,8 @@ generate_mergejoin_paths(PlannerInfo *root,
 			/* Select the right mergeclauses, if we didn't already */
 			if (sortkeycnt < num_sortkeys)
 			{
-				newclauses =
-					trim_mergeclauses_for_inner_pathkeys(root,
-														 mergeclauses,
-														 trialsortkeys);
+				newclauses = memo_trim(root, e, m, mergeclauses,
+									   trialsortkeys, sortkeycnt);
 				Assert(newclauses != NIL);
 			}
 			else
@@ -1792,11 +2369,8 @@ generate_mergejoin_paths(PlannerInfo *root,
 			cheapest_total_inner = innerpath;
 		}
 		/* Same on the basis of cheapest startup cost ... */
-		innerpath = get_cheapest_path_for_pathkeys(innerrel->pathlist,
-												   trialsortkeys,
-												   NULL,
-												   STARTUP_COST,
-												   is_partial);
+		innerpath = memo_cheapest_path(innerrel, trialsortkeys, STARTUP_COST,
+									   is_partial, m, e, sortkeycnt);
 		if (innerpath != NULL &&
 			(cheapest_startup_inner == NULL ||
 			 compare_path_costs(innerpath, cheapest_startup_inner,
@@ -1813,10 +2387,8 @@ generate_mergejoin_paths(PlannerInfo *root,
 				{
 					if (sortkeycnt < num_sortkeys)
 					{
-						newclauses =
-							trim_mergeclauses_for_inner_pathkeys(root,
-																 mergeclauses,
-																 trialsortkeys);
+						newclauses = memo_trim(root, e, m, mergeclauses,
+											   trialsortkeys, sortkeycnt);
 						Assert(newclauses != NIL);
 					}
 					else
@@ -2002,8 +2574,9 @@ match_unsorted_outer(PlannerInfo *root,
 		 * a nestloop, and even if some of the mergeclauses are implemented by
 		 * qpquals rather than as true mergeclauses):
 		 */
-		merge_pathkeys = build_join_pathkeys(root, joinrel, jointype,
-											 outerpath->pathkeys);
+		merge_pathkeys = memo_join_pathkeys(root, joinrel, jointype,
+											outerpath->pathkeys,
+											extra->robust_memo);
 
 		if (save_jointype == JOIN_UNIQUE_INNER)
 		{
@@ -2189,8 +2762,9 @@ consider_parallel_mergejoin(PlannerInfo *root,
 		/*
 		 * Figure out what useful ordering any paths we create will have.
 		 */
-		merge_pathkeys = build_join_pathkeys(root, joinrel, jointype,
-											 outerpath->pathkeys);
+		merge_pathkeys = memo_join_pathkeys(root, joinrel, jointype,
+											outerpath->pathkeys,
+											extra->robust_memo);
 
 		generate_mergejoin_paths(root, joinrel, innerrel, outerpath, jointype,
 								 extra, false, inner_cheapest_total,
@@ -2235,8 +2809,8 @@ consider_parallel_nestloop(PlannerInfo *root,
 		ListCell   *lc2;
 
 		/* Figure out what useful ordering any paths we create will have. */
-		pathkeys = build_join_pathkeys(root, joinrel, jointype,
-									   outerpath->pathkeys);
+		pathkeys = memo_join_pathkeys(root, joinrel, jointype,
+									  outerpath->pathkeys, extra->robust_memo);
 
 		/*
 		 * Try the cheapest parameterized paths; only those which will produce

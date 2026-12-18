@@ -52,6 +52,7 @@
 #include "partitioning/partbounds.h"
 #include "partitioning/partprune.h"
 #include "port/pg_bitutils.h"
+#include "portability/instr_time.h"
 #include "rewrite/rewriteManip.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -99,6 +100,17 @@ join_search_hook_type join_search_hook = NULL;
 static void set_base_rel_consider_startup(PlannerInfo *root);
 static RelOptInfo *robust_join_search(PlannerInfo *root, int levels_needed,
 									  List *initial_rels);
+static void robust_envelope_pass(PlannerInfo *root, RobustSearch *rs,
+								 int levels_needed, List *initial_rels);
+static pg_noinline void robust_envelope_rounds(PlannerInfo *root,
+											   RobustSearch *rs,
+											   int levels_needed,
+											   List *initial_rels,
+											   bool reverse);
+static pg_noinline void robust_envelope_replay(PlannerInfo *root,
+											   RobustSearch *rs,
+											   int levels_needed,
+											   List *initial_rels);
 static void set_base_rel_sizes(PlannerInfo *root);
 static void set_base_rel_pathlists(PlannerInfo *root);
 static void set_rel_size(PlannerInfo *root, RelOptInfo *rel,
@@ -3544,14 +3556,261 @@ standard_join_search(PlannerInfo *root, int levels_needed, List *initial_rels)
 }
 
 /*
+ * robust_envelope_pass
+ *	  The envelope pass of robust_join_search: the envelope C*(U, s) of every
+ *	  relation U and scenario s, from N plain searches in the order
+ *	  robust_round_order says.  With robust_debug_check_rounds on, the rounds
+ *	  run again afterwards and must give the same envelope bit for bit
+ *	  (robust_search_check_end); the main pass then starts from the state the
+ *	  rounds leave, as without the check.
+ */
+static void
+robust_envelope_pass(PlannerInfo *root, RobustSearch *rs, int levels_needed,
+					 List *initial_rels)
+{
+	instr_time	start,
+				elapsed;
+	void	   *ref;
+	const char *order = GetConfigOption("robust_round_order", false, false);
+
+	INSTR_TIME_SET_CURRENT(start);
+	switch ((RobustRoundOrder) robust_round_order)
+	{
+		case ROBUST_ROUND_ORDER_ROUNDS:
+		case ROBUST_ROUND_ORDER_REVERSE:
+			robust_envelope_rounds(root, rs, levels_needed, initial_rels,
+								   robust_round_order == ROBUST_ROUND_ORDER_REVERSE);
+			break;
+		case ROBUST_ROUND_ORDER_REPLAY:
+
+			/*
+			 * A partitionwise join builds child joins and their pairs below
+			 * populate_joinrel_with_paths, which the replay does not record:
+			 * run the rounds.
+			 */
+			if (enable_partitionwise_join)
+			{
+				order = "replay (rounds: partitionwise)";
+				robust_envelope_rounds(root, rs, levels_needed, initial_rels,
+									   false);
+			}
+			else
+				robust_envelope_replay(root, rs, levels_needed, initial_rels);
+			break;
+	}
+	INSTR_TIME_SET_CURRENT(elapsed);
+	INSTR_TIME_SUBTRACT(elapsed, start);
+	robust_search_report(rs, order, INSTR_TIME_GET_MILLISEC(elapsed));
+	if (!robust_debug_check_rounds)
+		return;
+
+	ref = robust_search_check_begin(rs);
+	INSTR_TIME_SET_CURRENT(start);
+	robust_envelope_rounds(root, rs, levels_needed, initial_rels, false);
+	INSTR_TIME_SET_CURRENT(elapsed);
+	INSTR_TIME_SUBTRACT(elapsed, start);
+	robust_search_report(rs, "rounds (check)", INSTR_TIME_GET_MILLISEC(elapsed));
+	robust_search_check_end(rs, ref);
+}
+
+/*
+ * robust_envelope_rounds
+ *	  robust_round_order = rounds: one round of the join search per
+ *	  scenario, in its own memory context, freed at the end of the round
+ *	  with the round's join relations, which are removed from join_rel_list
+ *	  and join_rel_hash as geqo_eval() does.  'reverse': the scenarios in
+ *	  reverse order (robust_round_order = reverse).  (Not inlined, so that
+ *	  profiles tell the rounds from the main pass.)
+ */
+static pg_noinline void
+robust_envelope_rounds(PlannerInfo *root, RobustSearch *rs, int levels_needed,
+					   List *initial_rels, bool reverse)
+{
+	MemoryContext search_cxt = CurrentMemoryContext;
+	int			savelength = list_length(root->join_rel_list);
+	struct HTAB *savehash = root->join_rel_hash;
+	RelOptInfo *rel;
+	int			lev;
+
+	root->robust_pass = ROBUST_PASS_ENVELOPE;
+	for (int k = 0; k < error_sample_count; k++)
+	{
+		int			s = reverse ? error_sample_count - 1 - k : k;
+		MemoryContext round_cxt;
+
+		round_cxt = AllocSetContextCreate(search_cxt,
+										  "RobDP envelope round",
+										  ALLOCSET_DEFAULT_SIZES);
+		MemoryContextSwitchTo(round_cxt);
+		root->robust_round = s;
+		robust_round_begin(rs, s);
+
+		root->join_rel_level = (List **)
+			palloc0((levels_needed + 1) * sizeof(List *));
+		root->join_rel_level[1] = initial_rels;
+		root->join_rel_hash = NULL;
+
+		for (lev = 2; lev <= levels_needed; lev++)
+		{
+			ListCell   *lc;
+
+			join_search_one_level(root, lev);
+
+			foreach(lc, root->join_rel_level[lev])
+			{
+				rel = (RelOptInfo *) lfirst(lc);
+
+				/* As in standard_join_search, and record C*(rel, s) */
+				generate_partitionwise_join_paths(root, rel);
+				robust_search_finish_rel(rs, rel, lev == levels_needed);
+			}
+		}
+
+		robust_round_end(rs, round_cxt);
+		root->join_rel_level = NULL;
+		root->join_rel_list = list_truncate(root->join_rel_list,
+											savelength);
+		root->join_rel_hash = savehash;
+
+		MemoryContextSwitchTo(search_cxt);
+		MemoryContextDelete(round_cxt);
+	}
+	root->robust_round = -1;
+}
+
+/*
+ * robust_envelope_replay
+ *	  robust_round_order = replay: round 0 runs as in robust_envelope_rounds
+ *	  and records the pairs make_join_rel() joins, level by level
+ *	  (RobustJoinEvent); rounds 1 .. N-1 run those pairs again
+ *	  (replay_join_rel) on round 0's join relations, SpecialJoinInfos and
+ *	  restrictlists, instead of enumerating the pairs and building the
+ *	  relations and restrictlists anew.  The pairs a search joins, their
+ *	  order and their restrictlists do not depend on the scenario (no cost
+ *	  or row count decides them); what does is what a round leaves on the
+ *	  relations, which robust_search_replay_reset() clears before each
+ *	  later round: paths, ParamPathInfos, rows (set again by the pair that
+ *	  built the relation, from the inputs' rows in the round's scenario).
+ *	  The rest of the round's state is reset as in the rounds
+ *	  (robust_round_begin / _end).  The join contexts' querylets, which
+ *	  depend only on the pair, are kept from round to round
+ *	  (robust_cost_replay_begin).
+ *
+ *	  What make_join_rel() builds in round 0 (the relations, restrictlists
+ *	  and recorded pairs) goes into a memory context of its own, 'pairs_cxt'
+ *	  (robust_search_pairs_cxt), kept until the last round ends; each round,
+ *	  round 0 included, builds its paths in its own context, freed at its
+ *	  end.  So the replay holds one round's paths at a time, as the rounds
+ *	  do, and the relations stay together in memory instead of among round
+ *	  0's paths.  Round 0's join_rel_list and join_rel_hash stay in place
+ *	  until then, for find_join_rel() (eqjoinsel_semi looks up the relation
+ *	  of a semi join's min_righthand, which a round has built already).
+ */
+static pg_noinline void
+robust_envelope_replay(PlannerInfo *root, RobustSearch *rs, int levels_needed,
+					   List *initial_rels)
+{
+	MemoryContext search_cxt = CurrentMemoryContext;
+	MemoryContext pairs_cxt;
+	int			savelength = list_length(root->join_rel_list);
+	struct HTAB *savehash = root->join_rel_hash;
+	struct HTAB *hash0 = NULL;
+	int			nrels0 PG_USED_FOR_ASSERTS_ONLY = 0;
+	List	  **levels;
+
+	root->robust_pass = ROBUST_PASS_ENVELOPE;
+	pairs_cxt = AllocSetContextCreate(search_cxt,
+									  "RobDP envelope pairs",
+									  ALLOCSET_DEFAULT_SIZES);
+	levels = (List **) MemoryContextAllocZero(pairs_cxt,
+											  (levels_needed + 1) * sizeof(List *));
+	levels[1] = initial_rels;
+
+	for (int s = 0; s < error_sample_count; s++)
+	{
+		MemoryContext round_cxt;
+		RelOptInfo *rel;
+		ListCell   *lc;
+		int			lev;
+
+		round_cxt = AllocSetContextCreate(search_cxt,
+										  "RobDP envelope round",
+										  ALLOCSET_DEFAULT_SIZES);
+		MemoryContextSwitchTo(round_cxt);
+		root->robust_round = s;
+		robust_round_begin(rs, s);
+		if (s == 0)
+		{
+			/* a round of robust_envelope_rounds, recording the pairs */
+			root->join_rel_level = levels;
+			root->join_rel_hash = NULL;
+			robust_search_record_begin(rs, levels_needed, pairs_cxt);
+			robust_cost_replay_begin(pairs_cxt);
+		}
+		else
+			robust_search_replay_reset(rs);
+
+		for (lev = 2; lev <= levels_needed; lev++)
+		{
+			if (s == 0)
+				join_search_one_level(root, lev);
+			else
+			{
+				foreach(lc, robust_search_joins(rs, lev))
+					robust_search_replay_join(root,
+											  (RobustJoinEvent *) lfirst(lc));
+			}
+			foreach(lc, levels[lev])
+			{
+				rel = (RelOptInfo *) lfirst(lc);
+
+				/* As in standard_join_search, and record C*(rel, s) */
+				generate_partitionwise_join_paths(root, rel);
+				robust_search_finish_rel(rs, rel, lev == levels_needed);
+			}
+		}
+
+		if (s == 0)
+		{
+			robust_search_record_end(rs);
+
+			/*
+			 * join_rel_hash is in the round's memory if a lookup outside
+			 * make_join_rel built it (eqjoinsel_semi's): build it again in
+			 * the pairs' memory, if the list is long enough to have one.
+			 */
+			MemoryContextSwitchTo(pairs_cxt);
+			root->join_rel_hash = NULL;
+			(void) find_join_rel(root,
+								 ((RelOptInfo *) llast(root->join_rel_list))->relids);
+			MemoryContextSwitchTo(round_cxt);
+			hash0 = root->join_rel_hash;
+			nrels0 = list_length(root->join_rel_list);
+		}
+		robust_round_end(rs, round_cxt);
+		Assert(list_length(root->join_rel_list) == nrels0);
+		/* a hash find_join_rel built after round 0 went with its round */
+		root->join_rel_hash = hash0;
+		MemoryContextSwitchTo(search_cxt);
+		MemoryContextDelete(round_cxt);
+	}
+
+	robust_cost_replay_end();
+	robust_search_replay_end(rs);
+	root->join_rel_level = NULL;
+	root->join_rel_list = list_truncate(root->join_rel_list, savelength);
+	root->join_rel_hash = savehash;
+	MemoryContextDelete(pairs_cxt);
+	root->robust_round = -1;
+}
+
+/*
  * robust_join_search
  *	  The join search of RobDP (optimizer/robustsearch.h), called by
  *	  standard_join_search in the base pass.
  *
- * Envelope pass (robust_search_rounds): one round of the search per
- * scenario, in its own memory context, freed at the end of the round with
- * the round's join relations, which are removed from join_rel_list and
- * join_rel_hash as geqo_eval() does.  Main pass: the search of
+ * Envelope pass (robust_search_rounds): one plain search per scenario
+ * (robust_envelope_pass), recording C*(U, s).  Main pass: the search of
  * standard_join_search, with each relation's paths selected once it is
  * complete (robust_select), or add_path() comparing paths per scenario.
  *
@@ -3566,58 +3825,12 @@ static RelOptInfo *
 robust_join_search(PlannerInfo *root, int levels_needed, List *initial_rels)
 {
 	RobustSearch *rs = robust_search_begin(root, initial_rels);
-	MemoryContext search_cxt = CurrentMemoryContext;
 	RelOptInfo *rel;
 	int			lev;
 
 	if (robust_search_rounds(rs) && !robust_search_load(rs))
 	{
-		int			savelength = list_length(root->join_rel_list);
-		struct HTAB *savehash = root->join_rel_hash;
-
-		root->robust_pass = ROBUST_PASS_ENVELOPE;
-		for (int s = 0; s < error_sample_count; s++)
-		{
-			MemoryContext round_cxt;
-
-			round_cxt = AllocSetContextCreate(search_cxt,
-											  "RobDP envelope round",
-											  ALLOCSET_DEFAULT_SIZES);
-			MemoryContextSwitchTo(round_cxt);
-			root->robust_round = s;
-			robust_round_begin(rs, s);
-
-			root->join_rel_level = (List **)
-				palloc0((levels_needed + 1) * sizeof(List *));
-			root->join_rel_level[1] = initial_rels;
-			root->join_rel_hash = NULL;
-
-			for (lev = 2; lev <= levels_needed; lev++)
-			{
-				ListCell   *lc;
-
-				join_search_one_level(root, lev);
-
-				foreach(lc, root->join_rel_level[lev])
-				{
-					rel = (RelOptInfo *) lfirst(lc);
-
-					/* As in standard_join_search, and record C*(rel, s) */
-					generate_partitionwise_join_paths(root, rel);
-					robust_search_finish_rel(rs, rel, lev == levels_needed);
-				}
-			}
-
-			robust_round_end(rs);
-			root->join_rel_level = NULL;
-			root->join_rel_list = list_truncate(root->join_rel_list,
-												savelength);
-			root->join_rel_hash = savehash;
-
-			MemoryContextSwitchTo(search_cxt);
-			MemoryContextDelete(round_cxt);
-		}
-		root->robust_round = -1;
+		robust_envelope_pass(root, rs, levels_needed, initial_rels);
 		robust_search_save(rs);
 	}
 

@@ -2364,3 +2364,517 @@ profile 本身没有问题：17 个多成员等价类的 42 条森林边全是 S
 - 命令和时间估计见 `case_job/RUN_M6_PAPER.md`：
   - 每模板 50 条，单线程规划约 14–16 h；
   - 新计划的执行约 3–7 h。
+
+## 37. envelope 轮提速，阶段 0：逐位对照工具和细分测量
+
+目标（用户，2026-12-04）：envelope 轮提速，结果必须和现在逐位一致。顺序是阶段 0（本节）→ 1（改循环顺序，level → join 对 → s）→ 2a（输入相同的场景合成一组，只枚举、只建一次候选）→ 2b（组内向量代价）。共享候选、混用场景子计划的做法 B 不做。阶段 0 不改任何计算。
+
+### 37.1 改动
+
+- **GUC `robust_round_order`**（enum，默认 `rounds`）：envelope 的 N 次搜索按什么顺序跑。
+  - `rounds`：现在的做法。
+  - `reverse`：同样的 rounds，场景倒过来跑（N−1 … 0），专门检验"每一轮不依赖前面的轮"。阶段 1 交错执行各场景，靠的正是这一点。
+  - 阶段 1、2 会加新的取值，同一个 binary 里新旧可以对比。
+- **GUC `robust_debug_check_rounds`**（bool，默认 off）：
+  - envelope 按所选顺序跑完以后，再按 `rounds` 跑一遍；所有 C*(U, s) 和 C*_p(U, s) 必须逐位相同，多出或缺少关系都报 ERROR。
+  - 重跑之前，先把 RestrictInfo 缓存和 robustcost.c 的状态恢复到 envelope 开始时的样子，见 37.2。
+- allpaths.c：轮循环搬进 `robust_envelope_rounds`（`pg_noinline`，profile 里能和主 pass 分开）；`robust_envelope_pass` 按 GUC 分派、计时、做检查。
+- **DEBUG1 一行 `RobDP envelope:`**（每次跑轮的 join search 一行）：顺序、关系数、envelope 自己的耗时，以及内存。
+  - 每轮 context 的块（最大 / 求和）；
+  - 每轮结束时仍在用的空间（总空间 − 空闲，最大 / 求和）。求和大约就是"所有场景的路径同时保留"时要占的内存。
+- 工具（case_job）：
+  - `env_ab.py`：同一 binary 两组 GUC（A、B），每个 query 各用新 session 写一次 envelope 文件，要求逐字节相同、计划相同；再交替各计时 `--timing` 次。env_ms 取规划器自己的计时。`--check_b` 给 B 打开 `robust_debug_check_rounds`。结果在 `<exp>/ab/<label>/`。
+  - `env_profile.py`：对一个反复 EXPLAIN 的 backend 跑 macOS `sample`，把 `robust_envelope_rounds` 下面的样本按类别切开（见 37.4）。
+
+### 37.2 逐位检查
+
+设置：本地 55503，论文 conf，并行 4，CARVER profile，pen0，16 个本地模板 × 每模板前 10 条 = 160 条。实验目录 `experiments/envelope-stage0`。
+
+- **`reverse` 对 `rounds`**：160/160 的 envelope 文件逐字节相同，计划相同；B 打开 `robust_debug_check_rounds`，没有报错（`gate_reverse_v2`）。
+- **make check**（debug 与 release；E[Pen]×8，lognormal，并行 4，`reverse` + 检查打开；debug 另有 `robust_debug_check_costs`）：
+  - 不带 robust 设置 215/215；
+  - robust 模式失败的仍是同样 16 个，都只是计划不同（预期）；
+  - 没有检查报错，没有 TRAP；结果文件与不开检查时相同，只有 join.out 不同，是已知的 j3 relallvisible 抖动（第 25 节）。
+- **变异**（每次换 binary 都先停掉服务器，否则 gen_plans 会继续用旧进程）：
+
+| 变异 | make check（debug） | JOB 16 条，只开轮检查 |
+|---|---|---|
+| MA：每 1000 次 record 改一个值 1e-9 | 877 次检查报错 | — |
+| MB：轮开头不恢复 RestrictInfo 缓存 | 被 `robust_debug_check_costs` 抓到（hash join 的 bucketsize 用了别的轮的值） | 10/16 报错，例如 C*(mc mi_idx, 0) 115137.59 对 112786.62 |
+| MC：轮结束不恢复 robustcost 状态 | 1 次段错误（指向已释放的轮内存） | 0/16，文件也全相同：JOB 上这部分状态不改变 C* |
+
+- **检查本身的一个漏洞（已修）**：最初的检查直接接着重跑 rounds，重跑继承了被测顺序留下的状态。MB 下所有轮都沿用第一轮写进缓存的 bucketsize，被测顺序和重跑犯同一个错，检查就放过了，而新 session 里写出的文件 10/16 不同。现在重跑前先恢复状态，MB 在 10/16 上报错。
+  - 结论：最强的是 `env_ab.py` 的跨 session 文件比较；进程内检查用来覆盖 make check 这类没有文件流程的场合。
+  - RestrictInfo 缓存确实影响 C*，阶段 1 必须给每个 s 各存一份。
+
+### 37.3 时间和内存（`timing`：A = rounds，B = reverse，各 3 次，新 session，中位数）
+
+- B/A 的几何平均 1.001，单个模板在 ±2% 内，这就是噪声水平。
+- envelope 占 pen0 规划时间：按 query 的中位数 82%；160 条合计 30.85 / 34.83 s = 89%。
+
+| 模板 | env ms | 规划 ms | 占比 | 每轮仍在用 MB | 20 轮求和 MB |
+|---|---|---|---|---|---|
+| 1、2、4、5 | 2.1–2.5 | 3.1–3.9 | 0.65–0.68 | 0.3 | 6 |
+| 11、12、14 | 20–23 | 25–28 | 0.81–0.83 | 2.5–2.9 | 48–58 |
+| 13 | 38.9 | 46.1 | 0.84 | 4.9 | 96 |
+| 21 | 56.4 | 66.0 | 0.86 | 7.1 | 137 |
+| 22、23 | 160–164 | 188 | 0.85–0.87 | 20–21 | 387–398 |
+| 27 | 460 | 516 | 0.89 | 56 | 1092 |
+| 33 | 783 | 887 | 0.88 | 87 | 1728 |
+| 28 | 1328 | 1477 | 0.90 | 155 | 3025 |
+
+"仍在用"里包括 add_path 没有释放的路径，也包括每对 join 每轮建的临时结构（restrictlist 等）。阶段 1 里后者每对只建一次，所以求和是上限。
+
+### 37.4 轮内时间分在哪（`sample`，6 条：T11、13、22、27、28、33 各 1 条，各 10 s）
+
+`robust_envelope_rounds` 占规划样本的 86–91%。每个样本归到它最深的、有类别的栈帧：
+
+| 类别 | 占轮内 % | 阶段 |
+|---|---|---|
+| pairs（join_search_one_level、make_join_rel、join_is_legal） | 5.5 | 1：每对只做一次 |
+| buildrel（build_join_rel：restrictlist、行数向量） | 8.4 | 1 |
+| joinctx（robust_cost_join_context、querylet 查找：rel 名字、strcmp、catcache） | 12.6 | 1 |
+| **小计** | **26.5** | |
+| joinpath（joinpath.c 的候选枚举：pathkeys、mergeclause、get_cheapest_path_for_pathkeys …） | 40.6 | 2a：每组一次 |
+| construct（create_*_path、build_join_pathkeys、ppi） | 3.7 | 2a |
+| **小计** | **44.3** | |
+| cost_initial / cost_final / 其他代价函数 | 7.3 / 2.5 / 0.1 | 2b：每组一次向量 |
+| **小计** | **9.9** | |
+| precheck、add_path、set_cheapest、Gather 等 | 19.3 | 每个场景都要做 |
+
+### 37.5 对计划的修正
+
+- **做法 1 比 12-02 的估计（8–15%）多**：
+  - 12-02 只算了 build_join_rel；
+  - 其实 join context 和 querylet 也是每对每轮重建，按 s 交错以后每对只做一次。
+  - 上限：轮内省约 25%，即轮快约 1.33×、pen0 规划少约 22%；切换视图的开销要从里面扣。
+- **2a 是大头**：
+  - 候选枚举占 44%，代价函数只占 10%；
+  - 按 12-02 的分组统计（加权后剩 38%），2a 再省约 27%；
+  - 1 + 2a 合起来，轮约快 2.1×（上限，决策拆组会让它变小）。
+- **2b 不值得**：只能再省约 6%，却要给向量代价补按 s 决策的语义。
+- **内存是阶段 1 的约束**：
+  - 全部场景同时保留时，T28 约 3 GB、T33 约 1.7 GB、T27 约 1.1 GB（上限）；
+  - 服务器 8 GB。
+  - 阶段 1 要先量交错执行时的真实峰值；不行就按场景分批，比如每批 5 个：每对的工作做 4 次而不是 1 次，省 21% 而不是 25%。
+
+## 38. envelope 轮提速，阶段 1：第 0 轮记录 join 对，其余轮重放（`robust_round_order = replay`）
+
+目标同第 37 节：结果和现在的 rounds 逐位一致。阶段 1 要省的是"每对 join、每轮都重做"的那部分工作（37.4 的 pairs、buildrel、joinctx，约占轮内 26.5%）。
+
+### 38.1 和计划不同的地方：用重放代替交错
+
+- 计划写的是改循环顺序，level → join 对 → s，所有场景的路径同时保留。问题在内存：37.3 量过，全部保留时 T28 约 3 GB。
+- 实际做法是 **replay**：
+  - 第 0 轮照常跑，make_join_rel 把每一对（rel1、rel2、joinrel、sjinfo、restrictlist、这一对是否新建了 joinrel）按顺序记下来；
+  - 第 1 … N−1 轮不再枚举 join 对、不再建关系和 restrictlist，直接在第 0 轮的关系上按记录的顺序调用 populate_joinrel_with_paths。
+- 省下的就是每对的工作，和交错一样多；但任何时候只保留一轮的路径，内存约等于 rounds。
+- 为什么能逐位一致：
+  - join 对、它们的顺序、restrictlist 都不取决于场景（没有任何代价或行数参与决定）；
+  - 取决于场景的是一轮留在关系上的东西：路径、ParamPathInfo、行数。每轮开始前把它们清空（`robust_search_replay_reset`）；新建关系的那一对重放时先按本轮场景重新估行数（`set_joinrel_size_estimates`，和 build_join_rel 一样）；
+  - 其余每轮状态（RestrictInfo 缓存、robustcost 状态、视图）照旧在每轮开头恢复。
+- 2a（输入相同的场景合成一组）原本依赖"同一对的所有场景同时在手"。replay 下要改成拿本轮的输入和已记录的枚举比对，阶段 2a 需要重新设计。
+
+### 38.2 改动
+
+- **GUC `robust_round_order` 新取值 `replay`**。开了 partitionwise join 时退回 rounds（子 join 是在 populate 里面建的，没有被记录），DEBUG1 行里的顺序写作 `replay (rounds: partitionwise)`。
+- joinrels.c：
+  - make_join_rel：在 replay 的第 0 轮里，把 build_join_rel 放到"pairs" context 里做，然后记录这一对（`robust_search_note_join`）；
+  - 新函数 `replay_join_rel`：重放一对。
+- robustsearch.c：
+  - 记录：`RobustJoinEvent` 按 level 存；
+  - 重放：`robust_search_replay_join`、`robust_search_replay_reset`；
+  - DEBUG1 行多一项 **peak**：一轮结束时 envelope 占的内存，即本轮 context 加上 pairs context。
+- robustcost.c：join context 的 querylet（`join_path_querylets`、`compute_semifactors` 的 querylet 和乘子）只取决于这一对，挂在这一对的记录上跨轮复用。
+  - querylet 的抽样按 (profile key, instance) 播种，和抽样顺序无关；
+  - querylet 读到的是内连接选择率缓存，这个值不取决于场景。
+- allpaths.c：`robust_envelope_replay`。
+- 中途的两版（都已替换，留作教训）：
+  1. querylet 缓存先用 dynahash（key 是 joinrel/outer/inner/restrictlist/jointype）。T28 有约 10 万个条目，查表的 cache miss 和省下的重算差不多，轮内时间没有变化。改成挂在每对的记录上（每对 2–4 项，线性查找）。
+  2. 第 0 轮的关系最初和第 0 轮的路径混在同一个 context 里，而且整个第 0 轮的 context 要保留到最后。结果后面各轮里 joinpath 慢了约 15%（palloc、bms_is_subset 等，关系散在 160 MB 的死路径中间，访问的页多了一倍），T28 只快了 7%，峰值内存约 2 轮。改成第 0 轮的关系和 restrictlist 单独放在 pairs context，第 0 轮的路径随它的 context 一起释放以后：快 16%，峰值约 1 轮加关系。
+- 工具：
+  - `env_ab.py`：读 peak，报告里加 B 的规划时间和 B/A；
+  - `env_profile.py`：认识 `robust_envelope_replay`，以及 replay_join_rel、set_joinrel_size_estimates 的归类。
+
+### 38.3 逐位检查
+
+- **JOB 160 条**（本地 55503，论文 conf，并行 4，CARVER，pen0；A = rounds，B = replay 并打开 `robust_debug_check_rounds`，`gate_replay`）：
+  - envelope 文件 160/160 逐字节相同；
+  - 计划 160/160 相同；
+  - 进程内检查没有报错。
+- **make check**（E[Pen]×8，lognormal，并行 4，replay 加轮检查；debug 另开 `robust_debug_check_costs`）：
+  - 两种 build 都是 16/215 失败，和 rounds 的 robust 设置相同，都只是计划不同；
+  - 检查报错 0，TRAP 0；
+  - release 的结果文件和第 37 节 rounds 下的 `rel_pen8` 全部相同；和 reverse 加检查的那次比，只有 join.out 不同，是已知的 j3 relallvisible 抖动；
+  - debug 的结果文件和第 37 节 debug reverse 加检查的那次全部相同。
+- **变异**（只改 build 目录，跑 make check，加轮检查）：
+
+| 变异 | make check |
+|---|---|
+| MR1：重放新建关系的那一对时不调用 set_joinrel_size_estimates（行数停在每轮开头清成的 0，robust_rows 为空） | 322 次检查报错，44/215 失败 |
+| MR3：每轮开头不清 joinrel 的 cheapest_unique_path | 0 次：等价变异。每个关系在本轮结束时 set_cheapest 已经清掉，再被当作输入时总是空的 |
+
+### 38.4 时间和内存
+
+`timing`：A = rounds，B = replay，不开检查；每条先各跑一次写文件（再次确认 160/160 逐字节相同、计划相同），再交替各计时 3 次，取中位数。peak 是一轮结束时 envelope 占的内存（rounds：这一轮的 context；replay：这一轮加上 pairs context）。
+
+| 模板 | env ms A → B | B/A | 规划 ms A → B | B/A | peak MB A → B |
+|---|---|---|---|---|---|
+| 1、2、3、4、5 | 1.1–2.5 → 1.0–2.1 | 0.85–0.86 | 2.1–3.8 → 1.9–3.4 | 0.90–0.93 | 0.3–0.5 → 0.2–0.5 |
+| 11、12、14 | 19.6–22.5 → 16.2–18.8 | 0.82–0.83 | 23.8–27.9 → 20.6–24.0 | 0.85–0.86 | 4.2 → 3.2–4.2 |
+| 13 | 38.2 → 31.6 | 0.83 | 45.3 → 38.7 | 0.86 | 8.4 → 6.3 |
+| 21 | 55.4 → 46.8 | 0.85 | 64.7 → 55.8 | 0.87 | 8.4 → 12.6 |
+| 22、23 | 157–163 → 132–137 | 0.84–0.85 | 185–187 → 159–161 | 0.87 | 25.2 → 25.2 |
+| 27 | 458 → 388 | 0.85 | 515 → 444 | 0.86 | 58.8 → 75.7 |
+| 32 | 3.9 → 3.1 | 0.80 | 5.0 → 4.2 | 0.84 | 1.0 → 0.8 |
+| 33 | 768 → 653 | 0.85 | 864 → 751 | 0.87 | 92.4 → 109.5 |
+| 28 | 1308 → 1105 | 0.85 | 1451 → 1249 | 0.86 | 159.5 → 176.8（最多 185.2） |
+| **全部 160 条** | 21.7 → 17.9（中位数） | **0.839** | 26.3 → 22.6 | **0.874** | |
+
+- 合计：envelope 30.19 → 25.56 s（−15.3%），pen0 规划 34.06 → 29.43 s（−13.6%）。
+- 每个模板都在 0.80–0.86 之间，大小查询差不多。
+- 内存：峰值比 rounds 多出 pairs context（第 0 轮的关系、restrictlist、记录和 querylet 缓存），T28 多约 17–26 MB，T33 多约 17 MB；不再是交错执行时的约 3 GB。小查询的 peak 反而略低，因为 rounds 的一轮 context 里还有关系本身。
+
+### 38.5 轮内还剩什么（`sample`，T28 和 T22 各一条，两个顺序紧挨着跑，单位：每次规划的 ms）
+
+| 类别 | T28 rounds | T28 replay | T22 rounds | T22 replay |
+|---|---|---|---|---|
+| pairs | 31.7 | 13.0 | 4.5 | 1.9 |
+| buildrel | 45.1 | 8.4 | 7.1 | 1.9 |
+| joinctx | 46.3 | 32.4 | 11.4 | 6.1 |
+| joinpath | 209.5 | 220.4 | 36.6 | 37.3 |
+| precheck、add_path | 88.2 | 98.9 | 17.4 | 18.4 |
+| 代价函数、construct 等 | 62.4 | 74.1 | 15.0 | 13.4 |
+| **轮内合计** | **483** | **447** | **92** | **79** |
+
+- 每对的工作从 123 ms 降到 54 ms（T28），T22 从 23 降到 10。
+- 剩下的 joinctx 主要是 `compute_semifactors`：每对每轮按本轮场景重估半连接因子，本来就是每个场景的工作。37.4 把它算进了"每对一次"，所以 25% 的估计偏高。
+- T28 上其他类别还多了约 33 ms，是规模最大时残留的局部性代价；T22 上没有。
+- buildrel 剩下的是每轮每个关系重估一次行数（必须做，见 38.1）。
+
+### 38.6 结论和下一步
+
+- replay 和 rounds 逐位一致（JOB 160 条跨 session 文件比较、进程内检查、make check、变异），envelope 快 16%，pen0 规划快 14%，内存约等于 rounds。
+- 和阶段 0 的估计（−25%）的差距：joinctx 里约 7 个百分点是每轮的半连接因子重估，本来就要每个场景做；T28 上还有少量局部性代价。
+- 下一步是 2a（候选枚举约占轮内一半，是剩下的大头）。replay 下各轮不再同时在手，2a 的分组要改成"本轮这一对的输入和已记录的枚举是否相同"，需要重新设计；内存不再是约束。
+
+## 39. 阶段 2a 的设计：枚举里哪些能跨轮复用（只做了测量，还没实现）
+
+阶段 1 之后，轮内约一半时间在 joinpath.c 的候选枚举（38.5）。本节回答三个问题：
+- 枚举的时间具体花在哪；
+- 枚举读了本轮的哪些代价和行数；
+- replay 下按"输入相同"分组能复用多少，要付出什么。
+
+结论是先做一个更小的版本（39.5）。测量用的文件在 `experiments/envelope-stage1/design2a/`。
+
+### 39.1 joinpath 的时间分在哪
+
+- **方法：**
+  - 另开一个 build：`build/v2-prof`，`-O2 -finline-hint-functions -fno-optimize-sibling-calls`，只有标了 inline 的函数才内联。这样 match_unsorted_outer、build_join_pathkeys 这些函数在 sample 里各有自己的帧。
+  - replay，T28、T22、T33、T27 各一条，各 10 s（`profile/prof_replay`）。
+  - 按调用栈上最深的"角色"函数归类。
+
+| 角色 | 占轮内 % | 内容 | 能否跨场景复用 |
+|---|---|---|---|
+| tail | 39.8 | 每个候选：robust_precheck_join、initial_cost_*、add_path_precheck、create_*_path、add_path | 否，每个场景都要做 |
+| structural | 21.2 | build_join_pathkeys 7.6、find_mergeclauses_for_outer_pathkeys 4.1、calc_nestloop_required_outer 2.5、select_outer_pathkeys_for_merge 2.2、make_inner_pathkeys_for_merge 1.7、calc_non_nestloop_required_outer 1.2、select_mergejoin_clauses 1.1、innerrel_is_unique 0.5 | 能：只取决于这一对和路径的形状 |
+| loop | 12.9 | 枚举函数本身（match_unsorted_outer 等）和它们的列表分配；其中 robust_select_retained 与 robust_extra_paths 共 1.6 | 只有分组复用时能 |
+| select | 7.7 | 按本轮代价选路径：get_cheapest_path_for_pathkeys 6.7、get_cheapest_parallel_safe_total_inner 0.7、compare_path_costs 0.3 | 一轮之内能（输入关系在本 level 不再变） |
+| joinctx | 7.0 | 半连接因子（每轮重估）、join context | 否 |
+| try_glue | 6.5 | try_* 函数本身：参数化检查、排序键检查 | 部分 |
+| 其余 | 4.9 | pairs、buildrel、finish 等 | — |
+
+这些比例来自不内联的 build，函数调用开销比 release 大。release 下 structural 的占比会小一些。
+
+### 39.2 枚举读了本轮的哪些东西（审计 joinpath.c）
+
+**依赖本轮场景的读取。** 只有下面这几处；其余读的都是这一对、关系、restrictlist 和 GUC，各轮相同：
+- 输入关系的路径表：pathlist、partial_pathlist 的成员和顺序（顺序按本轮代价排）；
+- `cheapest_total_path`、`cheapest_startup_path`、`cheapest_parameterized_paths`；
+- `get_cheapest_path_for_pathkeys` 和 `get_cheapest_parallel_safe_total_inner` 的结果，以及 generate_mergejoin_paths 里的两次 `compare_path_costs`；
+- get_memoize_path 里外侧关系的 `rows < 2`。
+
+**取决于场景、但不影响候选是哪些的。** 它们只影响候选的代价，在 tail 里算：
+- create_unique_path 选哈希还是排序。unique path 的 pathkeys 只有 NOOP 时非空，而 NOOP 不看代价；
+- material 路径和 memoize 路径的代价。
+
+**枚举的副作用。** 复用枚举时要照样做：
+- `clause_sides_match_join` 会设置 `rinfo->outer_is_left`：
+  - (rel1, rel2) 和 (rel2, rel1) 两次调用共用同一个 RestrictInfo，所以这个值来回翻；
+  - final_cost_hashjoin、mergejoin 的代价、find_mergeclauses_for_outer_pathkeys 都读它。
+- `create_unique_path` 把结果缓存在输入关系上（本轮内有效）。
+- `make_canonical_pathkey` 和 `update_mergeclause_eclasses` 第一次调用时建，之后幂等；第 0 轮已经全部建过。
+
+### 39.3 按输入分组能复用多少（临时打点，测完已撤，joinpath.c 和 HEAD 相同）
+
+**方法。**
+- 对 add_paths_to_joinrel 的每次调用（这一对 × 内外顺序 × jointype，T28 每轮 58,456 次）算几个指纹。
+- 每轮都完整枚举。如果第 s 轮的指纹在这次调用的前几轮里出现过，这一轮就可以复用以前的枚举，叫**跟随者**。
+- 按调用的耗时加权。第 0 轮永远要枚举，所以上限是 95%。
+
+**指纹。**
+- fp1：两个输入关系的路径表形状，即每条路径的类型、pathkeys、参数化、parallel_safe；不含代价。
+- fp2：fp1，加 cheapest 各项在表中的位置、rows < 2，再加路径表按总代价和启动代价的完整排名。
+- fp4：fp1，加 cheapest 位置、rows < 2，再加枚举中实际问到的每个代价判断（39.2 的那些函数）及其答案。
+- fp5：只含枚举真正读到的东西：
+  - 外侧关系的全部状态；
+  - 内侧只取 cheapest_total、参数化的 cheapest、partial 表的第一条；
+  - 判断和答案，答案连同它的形状。
+- fp3：这次调用依次送进 try_* 的候选序列本身：种类、内外路径在表中的位置、pathkeys、合并子句、排序键。
+  - 它没法在枚举之前算出来，所以是任何分组方法的上限。
+
+**正确性。**
+- 160 条里，fp2、fp4、fp5 相同而候选序列不同的情况一次都没有（逐调用、逐轮比较）。
+- 只看形状（fp1）不够：有 2.3% 的时间形状相同，候选却不同。
+
+跟随者占调用时间的 %：
+
+| 模板 | 每轮调用数 | fp1（其中错的） | fp2 | fp4 | **fp5** | fp5，每次调用最多 4 组 | fp3（上限） |
+|---|---|---|---|---|---|---|---|
+| 1 | 64 | 73.3（1.0） | 71.0 | 72.4 | 72.8 | 71.7 | 75.0 |
+| 2 | 64 | 75.6（1.0） | 75.3 | 75.3 | 75.4 | 75.1 | 76.1 |
+| 3 | 30 | 73.3（11.5） | 71.1 | 71.9 | 72.0 | 70.9 | 73.4 |
+| 4 | 64 | 80.6（0.1） | 80.3 | 80.5 | 80.7 | 79.6 | 82.3 |
+| 5 | 64 | 77.1（15.9） | 69.4 | 73.8 | 74.4 | 69.7 | 78.3 |
+| 11 | 760 | 79.9（2.5） | 77.2 | 78.2 | 79.2 | 75.9 | 84.4 |
+| 12 | 760 | 82.5（2.6） | 79.7 | 81.6 | 82.4 | 80.1 | 86.2 |
+| 13 | 1342 | 83.2（0.0） | 82.9 | 83.2 | 83.4 | 81.7 | 85.9 |
+| 14 | 680 | 74.1（4.5） | 67.4 | 70.9 | 73.0 | 68.8 | 80.6 |
+| 21 | 2194 | 76.2（6.1） | 69.3 | 73.6 | 74.6 | 68.5 | 80.6 |
+| 22 | 6544 | 63.2（3.9） | 53.4 | 60.2 | 63.3 | 57.5 | 76.6 |
+| 23 | 6544 | 74.6（0.7） | 70.3 | 73.7 | 75.8 | 71.3 | 86.5 |
+| 27 | 20506 | 73.8（3.5） | 67.5 | 71.4 | 72.7 | 68.0 | 80.8 |
+| 28 | 58456 | 61.3（2.8） | 53.2 | 59.0 | 61.6 | 53.1 | 77.4 |
+| 32 | 144 | 87.3（0.1） | 87.1 | 87.2 | 87.2 | 87.1 | 87.5 |
+| 33 | 28710 | 74.1（0.6） | 68.6 | 72.4 | 74.9 | 68.9 | 82.6 |
+| **全部 160 条** | 7932 | 68.3（2.3） | 61.5 | 66.2 | **68.5** | 61.8 | 80.0 |
+
+**要记下的量。** 按 fp5 分组时，每组要记的是领头那一轮的候选序列；最后一轮出现的新组不用记。T28 的量（单条最大）：
+- 不设上限：约 1,000 万个候选、300 万个判断；
+- 每次调用最多 4 组：440 万个候选；
+- 每次调用最多 2 组：230 万个候选。
+
+T28 每轮送进 try_* 的候选约 110 万个，平均每次调用约 19 个。
+
+### 39.4 两种做法
+
+#### 做法 M：只缓存纯函数的结构部分
+
+**缓存什么。**
+1. 每次调用。挂在 replay 的记录（RobustJoinEvent）上，放在 pairs context。键是（外、内、jointype）：
+   - sort_inner_and_outer 的结构部分：select_outer_pathkeys_for_merge 的结果，以及每个领头 pathkey 对应的 (outerkeys, cur_mergeclauses, innerkeys, merge_pathkeys)。每轮只按代价选 outer_path、inner_path、partial outer 和 safe inner；
+   - generate_mergejoin_paths 的结构部分，按外侧路径的 pathkeys（按内容）查：mergeclauses、innersortkeys，以及按 sortkeycnt 裁剪后的子句（用到时才算）。串行版和并行版都用它；
+   - innerrel_is_unique 的结果。
+2. 每个 joinrel：build_join_pathkeys 里 truncate_useless_pathkeys 算出的有用前缀长度 nuseful，按外侧 pathkeys 的内容查。
+   - 返回值照原样构造：NIL、原列表本身，或者 list_copy_head。所以和不缓存时连返回的对象都相同。
+3. 每轮，随本轮 context 一起释放：get_cheapest_path_for_pathkeys 的结果，按（输入关系、pathkeys 内容、代价标准、parallel）记。
+   - 输入关系属于更低的 level，本轮已经 set_cheapest，之后不再变。
+4. 两处小改：
+   - robust_select_retained 每次调用只算一次；
+   - robust 额外路径为空时，不再复制 cheapest_parameterized_paths 列表。
+
+**不缓存什么。** select_mergejoin_clauses 和 hash 子句的循环照常每次跑（共约 1.1%）。原因是它们设置 outer_is_left（39.2）。被缓存的函数都在它们之后调用，读到的标志和原来一样。
+
+**为什么逐位一致。**
+- 缓存的都是纯函数。它们的输入各轮相同：这一对的子句列表、canonical pathkey、EC、joinrel 的 joininfo、query_pathkeys，以及本次调用设好的 outer_is_left。
+- 返回的列表内容相同，下游只按内容比较、不修改它们。
+  - generate_mergejoin_paths 里的 list_truncate 改的是 list_copy 出来的副本，缓存的 innersortkeys 不会被改。
+- 第 3 项只在一轮之内成立：键里有关系指针，表随轮释放。
+
+**范围。**
+- 只在 replay 下打开，因为缓存挂在记录上；rounds 和主 pass 不变。
+- 另加一个 GUC（暂名 `robust_enum_memo`），便于 A/B。
+
+**估计。**
+- 在不内联的 build 里，可缓存的部分约占轮内：
+  - 四个结构函数 15.6%；
+  - 选路径 6.7%，估计能省一半；
+  - 两处小改 1.6%。
+- 扣掉查表开销，**轮内约 −10% 到 −15%**。release 下比例会小一些。
+- 内存：每次调用几项、每个 joinrel 几项。T28 估计几 MB。
+
+**检查。** 和阶段 1 相同，再加缓存自己的检查：
+- A = replay，B = replay + memo（B 再开 robust_debug_check_rounds）：160 条 envelope 文件逐字节相同、计划相同；
+- make check，release 和 debug（debug 开 check_costs）；
+- debug build 里加交叉检查：缓存命中时也算一遍原函数，比较内容；
+- 三个变异，都应该被抓到：
+  - (a) build_join_pathkeys 的键不含 pathkeys；
+  - (b) 每轮的选路径缓存在轮末不清；
+  - (c) 缓存 select_mergejoin_clauses，但不重设 outer_is_left。
+
+#### 做法 G：分组重放（原来的 2a）
+
+**怎么做。**
+- **领头：** 某个 fp5 状态第一次出现的那一轮完整枚举，并按顺序记下：
+  - 每个候选：种类、jointype、内外路径在表中的位置（或者 unique/memoize/material 包装）、pathkeys、子句、排序键；
+  - 每个代价判断的问题和答案；
+  - outer_is_left 的设置。
+- **跟随：** 之后的轮先比对本轮这次调用的读取集合（外侧状态和内侧那几项），再把记下的判断在本轮重新问一遍。
+  - 全部相同：按记录直接调用 try_*，跳过枚举；
+  - 有不同：完整枚举，作为新的一组。
+
+**为什么逐位一致。**
+- 枚举是确定性的。它读到的只有两类：结构（各轮相同）和 39.2 列出的那些。
+- 如果后者读到的值都和领头相同，按归纳每一步都相同，送进 try_* 的候选序列也相同。
+- fp5 的测量（39.3）在 160 条上没有一次例外。
+
+**估计。**
+- 跟随者占调用时间 68.5%（T28 62%）。
+- 每个跟随者省下 structural、loop、select，减去比对和重放，约占它自身时间的 35–40%。
+- 单独做：**轮内约 −20%**。在 M 之后再做：额外约 −10%。
+
+**代价。**
+- 内存：
+  - T28 要记约 1,000 万个候选和 300 万个判断。紧凑编码（每个候选 8 字节，列表按调用去重）约 100 MB；
+  - 每次调用最多 4 组：约 40 MB，但跟随者降到 53%；
+  - 作为对比，T28 现在的峰值约 180 MB。
+- 复杂：
+  - 路径要按位置重新对应；
+  - 包装路径要在相同的位置重建；
+  - outer_is_left 要在相同的时刻重设；
+  - 判断要重放。
+  - 漏掉任何一处读取都不会有编译错误，只能靠交叉检查发现。
+
+### 39.5 建议
+
+- **先做 M。**
+  - 逐位一致对每个缓存的函数各自成立，不依赖分组的论证；
+  - 每一轮都受益，包括第 0 轮；
+  - 内存很小。
+- **做完 M 后重新 profile。** 如果 loop 和剩下的选路径仍占轮内 15% 以上，再考虑 G：每次调用最多 4 组，分组键用 fp5 的读取集合。
+- **上限。**
+  - 任何"按输入复用枚举"的方法，最多复用 80% 的调用时间（fp3）；
+  - tail（约 40%：每个场景的代价、剪枝、add_path）和半连接因子（7%）不在 2a 的范围内。
+
+## 40. envelope 轮提速，阶段 2a：做法 M（`robust_replay_memo`，默认 on）
+
+目标同第 37 节：所有关系、所有场景的 C*(U,s) 和 C*_p(U,s) 逐位一致。做法 M 的设计见 39.4、39.5。实验文件在 `experiments/envelope-stage2a/`。
+
+### 40.1 改动（和 39.4 的设计相比）
+
+- **GUC `robust_replay_memo`**（USERSET，开发者选项，默认 on）。
+  - 只在 replay 的 envelope 轮里起作用，因为缓存挂在 replay 的记录上；
+  - rounds、reverse、主 pass 都不变，partitionwise 时 replay 本来就退回 rounds；
+  - 设计里暂名 robust_enum_memo。
+- **每次调用一项（RobustJoinMemo）。** 键是 RobustJoinEvent × 外 × 内 × jointype，放在 pairs context，存三类东西：
+  - sort_inner_and_outer：select_outer_pathkeys_for_merge 的结果，以及每个领头 pathkey 的 (outerkeys, mergeclauses, innerkeys, merge_pathkeys)；
+  - 每种外侧排序（按 pathkeys 内容）一项：有用前缀长度 nuseful（build_join_pathkeys 用）、mergeclauses、innersortkeys，以及按 sortkeycnt 裁剪后的子句；
+  - innerrel_is_unique 的结果。
+- **每个值第一次算的时刻和原代码相同。** 所以第一次创建 canonical pathkey、调用 update_mergeclause_eclasses 等副作用发生在同一时刻；之后的轮再调这些函数，也只会找到已有的东西。
+- **选路径（get_cheapest_path_for_pathkeys）。**
+  - 每个（内侧关系、排序前缀内容）在整个 replay 里只有一个 RobustMemoInner：hash 表放在 pairs context，经 `robust_search_memo_state` 取到；
+  - 它记本轮的 4 个答案（代价标准 × parallel），用 `robust_round_serial` 标出是哪一轮的，换轮就清；
+  - 每个外侧排序项记住自己的内侧排序的每个前缀对应哪个 RobustMemoInner，所以查一次是一次数组下标。
+- **照常每次跑的：** select_mergejoin_clauses 和 hash 子句的循环，因为它们设置 outer_is_left（39.2）。
+- **交叉检查：** robust_debug_check_rounds 打开时，每次命中都重算一遍原函数，和缓存的结果比较（列表逐个元素比指针，路径比指针），不同就 elog ERROR。
+- **其他文件：**
+  - pathkeys.c：新函数 `pathkeys_useful_count`，truncate_useless_pathkeys 改用它，行为不变；
+  - robustsearch.c：`robust_round_serial`（每轮加一）、`robust_search_enum_cache`、`robust_search_memo_state`；
+  - JoinPathExtraData 多一个 `robust_memo` 字段（robustcost.c 里自己构造的 extra 先 memset，所以是 NULL）。
+- **和设计不同的地方：**
+  1. nuseful 挂在每次调用的外侧排序项上，不是挂在每个 joinrel 上。调用本身就确定了 joinrel，效果一样；
+  2. 两处小改没有做：robust_select_retained 每次调用只算一次、额外路径为空时不复制列表。这样 memo off 时的代码路径和阶段 1 完全相同，A/B 干净；
+  3. 选路径缓存的做法，见下一节。
+
+### 40.2 查表开销：第一版太慢
+
+- **第一版：** 外侧排序项和每个关系的选路径表都是 List，线性查找。
+  - 不内联的 build（`v2-prof`）里，查表约占轮内 11.8%：memo_pathkeys 5.2、memo_cheapest_path 3.0、memo_join_pathkeys 2.1；
+  - 省下的部分有一半被它吃掉，T28 的 envelope 只快 9%。
+- **临时计数**（T22 和 T28 各一条，A、B 两边，测完已撤）：
+  - 外侧排序查找 3,565 万次，每次调用平均 4.2 项；
+  - 选路径 984 万次。每个关系的表平均 6.6 项，命中位置平均 4.7；同一外侧排序在同一轮里重复问的只占 14%，其余命中来自别的调用。
+- **第二版：**
+  - 外侧排序项放进数组，键内联在项里。先试上次命中的那项（命中 41%），再试它的下一项（43%），最后才全扫；
+  - 选路径改用上面的 RobustMemoInner，查一次是一次数组下标。
+- **结果：**
+  - 查表从 11.8% 降到 7.7%，其中 memo_cheapest_path 从 3.1 降到 0.5；
+  - 剩下的是调用次数本身：T28 一条就有上千万次，每次约 1–2 ns。release 里大多会内联掉。
+
+### 40.3 逐位检查
+
+**跨 session 的文件比较**（本地 55503，论文 conf，并行 8，`env_ab.py`）：A、B 各跑一次，把 envelope 写进文件，再逐字节比较文件、比较计划。B 同时打开 `robust_debug_check_rounds`，其中包括 memo 的逐项交叉检查。
+
+| 检查 | A | B | 查询 | 文件相同 | 计划相同 |
+|---|---|---|---|---|---|
+| 16 个模板，每个 80 条（`gate16_p80`） | replay，memo off | replay + memo + 检查 | 1280 | 1280 | 1280 |
+| 原来的轮序（`gate_rounds_p10`） | rounds | replay + memo + 检查 | 160 | 160 | 160 |
+| 其他配置：pen8、prob0、ec_8ep、8rc，每模板 5 条 | replay，memo off | replay + memo + 检查 | 4 × 80 | 320 | 320 |
+| PAR2QO 仓库原来的 profile（`m3_repo`） | replay，memo off | replay + memo + 检查 | 160 | 160 | 160 |
+| 两次计时运行里写文件的那一次（不开检查） | 见 40.4 | | 2 × 160 | 320 | 320 |
+
+- 进程内检查没有报错，B 的每一条都确实跑了检查（报告里有 check 时间）。
+- **只有 16 个模板：** 本地库缺 cast_info 等 7 张表（没有获准下载）。另外 14 个模板的 400 条在 `gate_all_p25` 里都报"表不存在"，和 memo 无关。
+- **四种配置的 envelope 和 pen0 逐字节相同**（T13 上比过），因为 C* 不取决于目标函数和保留数。所以这一组检查的是主 pass 用 envelope 选出的计划。
+- **m3_repo 的 envelope 和 m3 不同**（T13、T22 各 2 条都不同），是独立的一组数据。
+- conf 的 max_parallel_workers_per_gather 是 8，partial 路径和 consider_parallel_* 都走到了。
+
+**make check**（E[Pen]×8，lognormal，并行 4，replay + memo + 轮检查；debug 另开 `robust_debug_check_costs`）：
+- release：16/215 失败，和 rounds 下的 robust 设置相同，都只是计划不同。结果文件和第 37 节 rounds 下的 `rel_pen8_check` 全部相同；检查报错 0，memo 报错 0，TRAP 0。
+- debug：同样 16/215。和 `rel_pen8_check` 比只有 join.out 不同，是已知的 j3 relallvisible 抖动（NL ↔ Hash Join）。以前的 `dbg_pen8_check` 和阶段 1 的 replay 检查也出现过，两个方向都有。
+- release，不开 robust：215/215 通过。
+
+**变异**（只改源码、在 debug build 里跑 make check，replay + memo + 轮检查；做完已恢复，并和备份逐字节比过）：
+
+| 变异 | memo 报错 | make check |
+|---|---|---|
+| MA：外侧排序项只比第一个 pathkey | 66（有用前缀 53，merge 子句 13） | 26/215 失败 |
+| MB：选路径的答案换轮不清（后面的轮拿到前面某轮已释放的路径） | 662（cheapest path） | 61/215 失败 |
+| MC：查调用的缓存时不分哪边是外侧（拿到反方向那次调用的，outer_is_left 正好相反） | 157（inner uniqueness 154，outer sort order 3） | 141/215 失败，26 次 TRAP |
+| MD：RobustMemoInner 的键不含关系（不同关系共用答案） | 789（cheapest path） | 70/215 失败 |
+
+- 设计里的变异 (c)（缓存 select_mergejoin_clauses 但不重设 outer_is_left）没有直接做，因为 M 不缓存它。MC 是效果最接近的一个。
+
+### 40.4 时间和内存
+
+`timing`：16 个模板各 10 条，不开检查。每条先各跑一次写文件，再交替各计时 3 次，取中位数。两次运行：
+- `timing_memo_p10`：A = replay，B = replay + memo；
+- `timing_rounds_p10`：A = rounds，B = replay + memo。
+
+| 模板 | env ms：replay → + memo | B/A | env ms：rounds → replay + memo | B/A | peak MB：rounds / replay / + memo |
+|---|---|---|---|---|---|
+| 1、2、3、4、5 | 1.0–2.4 → 1.0–2.3 | 0.90–0.98 | 1.2–2.6 → 0.9–2.0 | 0.77–0.80 | 0.3–0.5 / 0.2–0.5 / 0.3–0.5 |
+| 11、12、14 | 16.6–19.7 → 14.6–16.9 | 0.86–0.89 | 19.9–23.6 → 14.8–17.1 | 0.72–0.74 | 4.2 / 3.2–4.2 / 4.2–4.3 |
+| 13 | 32.5 → 28.6 | 0.87 | 39.5 → 28.9 | 0.72 | 8.4 / 6.3 / 8.5 |
+| 21 | 48.2 → 41.4 | 0.86 | 57.8 → 42.1 | 0.73 | 8.4 / 12.6 / 12.6 |
+| 22、23 | 137–142 → 118–122 | 0.86–0.87 | 164–172 → 123–127 | 0.74–0.75 | 25.2 / 25.2 / 33.8 |
+| 27 | 399 → 335 | 0.84 | 476 → 343 | 0.72 | 58.8 / 75.7 / 76.0 |
+| 32 | 3.2 → 2.9 | 0.90 | 4.1 → 2.9 | 0.72 | 1.0 / 0.8 / 1.1 |
+| 33 | 674 → 582 | 0.87 | 792 → 592 | 0.75 | 92.4 / 109.5 / 118.4 |
+| 28 | 1132 → 979 | 0.87 | 1360 → 990 | 0.73 | 159.5 / 176.8 / 202.5（最多 210.9） |
+| **全部 160 条** | 18.6 → 16.0（中位数） | **0.891** | 22.5 → 16.5 | **0.748** | |
+
+- **合计：**
+  - 相对阶段 1：envelope 26.37 → 22.76 s（−13.7%），pen0 规划 30.29 → 26.69 s（−11.9%）；
+  - 相对 rounds：envelope 31.35 → 22.97 s（−26.7%），规划 35.30 → 26.95 s（−23.7%）。
+- 大模板 0.84–0.87；最小的几个模板（每条约 2 ms）只有 0.90–0.98，因为结构部分本来就少。
+- **内存：** memo 让峰值多 2–26 MB（T28 +26，T22、T23、T33 约 +9）。相对 rounds，T28 的峰值多 43 MB（+27%）。
+
+**轮内还剩什么**（`v2-prof`，T28、T22 各一条）。两次运行里 tail 的工作完全相同，所以按 tail 的样本数把两次换算到同一尺度，单位是 memo off 时的轮内 %：
+
+| 角色 | memo off | memo on |
+|---|---|---|
+| tail（每个候选的代价、剪枝、add_path） | 39.9 | 39.9 |
+| structural | 20.8 | 4.5 |
+| select | 7.0 | 1.8 |
+| memo 查表（off 时是包装函数自己的帧） | 1.7 | 6.4 |
+| loop | 12.6 | 12.9 |
+| try_glue | 6.4 | 6.4 |
+| joinctx | 6.8 | 6.8 |
+| 其余 | 4.9 | 4.4 |
+| **合计** | **100** | **82.9** |
+
+- loop、try_glue、joinctx 前后几乎不变，说明这样换算是对的。
+- structural 剩下的主要是每个候选的 calc_*_required_outer 和 bms 操作，取决于路径的参数化，不在 M 的范围内。
+
+### 40.5 结论和下一步
+
+- **逐位一致。** M 和 memo off、和 rounds 都逐位一致：
+  - 跨 session 的文件比较：1280 + 160 + 320 + 160 条，加上计时运行的 320 条；
+  - 进程内对每个缓存答案的交叉检查；
+  - make check；
+  - 4 个变异全部被抓到。
+- **速度。** envelope 比阶段 1 再快 13.7%，合计比 rounds 快 26.7%。和 39.4 估计的 −10% 到 −15% 一致。内存多 2–26 MB。
+- **现在轮内**（memo on 时各自的占比）：tail 48.2%，loop 15.5%，joinctx 8.2%，查表 7.7%，try_glue 7.7%，structural 5.4%，select 2.1%。
+- **G 是否值得做。** loop 加 select 约 17.6%，过了 39.5 定的 15% 门槛。G 能省的是 loop、剩下的 select，以及一部分 try_glue 和查表；按 39.3 跟随者占调用时间 68.5% 估计，还有约 −10%。代价是内存 40–100 MB，而且复杂。要不要做 G 由用户决定。
+- **默认值。** memo 默认 on，但 `robust_round_order` 的默认值仍是 rounds，所以默认配置下 memo 不起作用。要不要把 replay 设成默认，也由用户决定。
