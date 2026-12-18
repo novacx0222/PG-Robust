@@ -69,7 +69,8 @@ INSTALL = {}   # mode -> bin directory, from --m0_bin / --m1_bin / --m3_bin / --
 # m7: robdp-m7, m6 with robust_tie_break = original (MODE_GUCS: ties as v20 but reproducible, no Path
 # pointers; robust_tie_break = cost, the binary's default, is m6 bit for bit).  m3 ... m7 take the same settings.
 MODES = ('m0', 'm1', 'm3', 'm4', 'm5', 'm6', 'm7')
-MODE_GUCS = {'m7': {'robust_tie_break': 'original'}}   # mode -> {GUC: value} for every robust configuration
+MODE_GUCS = {'m6': {'robust_keep_features': 'on'},   # robust_keep_features: default off since the envelope merge; m6/m7 ran with on
+             'm7': {'robust_tie_break': 'original', 'robust_keep_features': 'on'}}   # mode -> {GUC: value} for every robust configuration
 TEMPLATES = ','.join(str(t) for t in range(1, 34) if t != 29)   # 29: its released sample-50.csv is another script's
 LOCAL16 = '1,2,3,4,5,11,12,13,14,21,22,23,27,28,32,33'   # the templates of the laptop's 14-table imdb
 # name: (main objective, retain strategy, retain_path_limit, add_path_limit), as case_job/ep8.py
