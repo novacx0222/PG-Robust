@@ -54,7 +54,7 @@ ROOT = os.environ.get('ROBDP_HOME', os.path.expanduser('~/RobDP'))
 def default_bin(mode):
     """<ROOT>/install/<mode>/bin, else the local build names of m1 / m3"""
     legacy = {'m1': 'p0-release', 'm3': 'v2-release', 'm4': 'v2-release', 'm5': 'v2-release', 'm6': 'v2-release',
-              'm7': 'v2-release'}
+              'm7': 'v2-release', 'm8': 'v2-release'}
     for name in (mode, legacy.get(mode)):
         if name and os.path.isdir(f'{ROOT}/install/{name}/bin'):
             return f'{ROOT}/install/{name}/bin'
@@ -68,11 +68,14 @@ INSTALL = {}   # mode -> bin directory, from --m0_bin / --m1_bin / --m3_bin / --
 # m5 bit for bit; off: a complete selection keeps exactly add_path_limit + retain_path_limit paths, as v20);
 # m7: robdp-m7, m6 with robust_tie_break = original (MODE_GUCS: ties as v20 but reproducible, no Path
 # pointers; robust_tie_break = cost, the binary's default, is m6 bit for bit).  m3 ... m7 take the same settings.
-MODES = ('m0', 'm1', 'm3', 'm4', 'm5', 'm6', 'm7')
+MODES = ('m0', 'm1', 'm3', 'm4', 'm5', 'm6', 'm7', 'm8')
 # mode -> {GUC: value} for every robust configuration.  robust_keep_features defaults to off since 2026-12-17;
 # m6 and m7 ran with it on, so they set it (a tag's TAG_GUCS, e.g. <m>_off, still override it).
 MODE_GUCS = {'m6': {'robust_keep_features': 'on'},
-             'm7': {'robust_tie_break': 'original', 'robust_keep_features': 'on'}}
+             'm7': {'robust_tie_break': 'original', 'robust_keep_features': 'on'},
+             # m8: robdp-m8, m7's code plus the envelope speedup (round replay + memo: bit for bit the rounds'
+             # envelope, faster); robust_keep_features at its default, off
+             'm8': {'robust_tie_break': 'original', 'robust_round_order': 'replay', 'robust_replay_memo': 'on'}}
 TEMPLATES = ','.join(str(t) for t in range(1, 34) if t != 29)   # 29: its released sample-50.csv is another script's
 LOCAL16 = '1,2,3,4,5,11,12,13,14,21,22,23,27,28,32,33'   # the templates of the laptop's 14-table imdb
 # name: (main objective, retain strategy, retain_path_limit, add_path_limit), as case_job/ep8.py
@@ -99,7 +102,7 @@ GRID = ','.join(f"{'' if k == 1 else k}{n}" for k in (1, 4, 8) for n in GRID_OBJ
 PAPER_MAIN = {'ec': 3, 'ep': 1, 'eps': 11, 'qp': 12, 'rc': 6}
 PAPER_DV = {'ec': 3, 'ep': 1, 'eps': 11, 'qp': 12, 'rc': 6, 'sim': 13, 'ecj': 16, 'mix': 14, 'rand': 7,
             'qs': 18, 'es': 5}
-TAG_GUCS = {}   # tag -> {GUC: value} beyond CONFIGS' four (robust modes m3 ... m7 only)
+TAG_GUCS = {}   # tag -> {GUC: value} beyond CONFIGS' four (robust modes m3 ... m8 only)
 for _m, _o in PAPER_MAIN.items():
     CONFIGS.setdefault(_m, (_o, 0, 0, 1))
     CONFIGS[f'{_m}_off'] = (_o, 0, 0, 1)
