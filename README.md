@@ -120,7 +120,7 @@ All parameters can be set per session with `SET`.
 | `robust_search` | on | RobDP's join search: dominance over the error scenarios. |
 | `robust_select` | on | Keep, per join relation, the paths the objectives select (off: every non-dominated path). |
 | `robust_envelope` | on | Envelope pass: one join search per error scenario (needed by the penalty objectives). |
-| `robust_keep_features` | on | Also keep the best unparameterized and best parallel-safe path when none was selected (off: exactly `add_path_limit + retain_path_limit` paths, as the original code). |
+| `robust_keep_features` | off | Also keep the best unparameterized and best parallel-safe path when none was selected (off: exactly `add_path_limit + retain_path_limit` paths, as the original code). The m7 experiments ran with it on. |
 
 ### Files
 

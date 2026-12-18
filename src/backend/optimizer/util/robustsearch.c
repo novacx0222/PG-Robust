@@ -31,6 +31,8 @@
 #include "utils/jsonb.h"
 #include "utils/memutils.h"
 
+uint64		robust_round_serial = 0;
+
 /* The estimates a RestrictInfo caches, which a round may change */
 typedef struct SavedRinfo
 {
@@ -105,7 +107,33 @@ struct RobustSearch
 	List	   *rel_saves;
 	List	   *path_saves;
 	List	   *ppi_saves;
+	/* the envelope pass's memory, for robust_search_report */
+	Size		round_mem_max;	/* the most a round's context held */
+	Size		round_mem_sum;	/* summed over the rounds */
+	Size		round_live_max; /* the most a round left in use at its end */
+	Size		round_live_sum; /* summed over the rounds */
+	Size		round_peak;		/* the most the envelope held at a round's
+								 * end: the round's context and held_cxt */
+	/* robust_round_order = replay: round 0's join pairs, by level */
+	bool		recording;		/* round 0 is running */
+	int			nlevels;
+	List	  **joins;			/* RobustJoinEvents, [2 .. nlevels] */
+	RobustJoinEvent *cur_event; /* the pair being joined */
+	MemoryContext held_cxt;		/* the pairs' memory (round 0's relations
+								 * and restrictlists), kept for the others */
+	void	   *memo_state;		/* joinpath.c's robust_replay_memo, in it */
 };
+
+/*
+ * robust_debug_check_rounds: the envelope a round order gave, set aside
+ * while the rounds run again (robust_search_check_begin / _end)
+ */
+typedef struct EnvCheck
+{
+	int			n;				/* relations recorded then (env_order) */
+	double	   *cost;			/* n × N values */
+	double	   *partial;
+} EnvCheck;
 
 /* ----------------------------------------------------- RestrictInfos */
 
@@ -1026,6 +1054,7 @@ robust_round_begin(RobustSearch *rs, int s)
 		MemoryContextSwitchTo(old);
 	}
 	rs->round = s;
+	robust_round_serial++;
 	reset_rinfos(rs);
 	foreach(lc, rs->view_rels)
 		view_rel(rs, (RelOptInfo *) lfirst(lc), s);
@@ -1044,15 +1073,384 @@ robust_round_record(RobustSearch *rs, RelOptInfo *rel)
 /*
  * robust_round_end
  *		Put the level-1 relations back, and robustcost.c's state.  To be
- *		called before the round's memory is freed.
+ *		called before the round's memory ('round_cxt') is freed.
  */
-void
-robust_round_end(RobustSearch *rs)
+/* The space of a context and its children, and how much of it is free */
+static void
+context_space(MemoryContext cxt, Size *total, Size *free)
 {
+	MemoryContextCounters c;
+
+	memset(&c, 0, sizeof(c));
+	cxt->methods->stats(cxt, NULL, NULL, &c, false);
+	*total += c.totalspace;
+	*free += c.freespace;
+	for (MemoryContext ch = cxt->firstchild; ch != NULL; ch = ch->nextchild)
+		context_space(ch, total, free);
+}
+
+void
+robust_round_end(RobustSearch *rs, MemoryContext round_cxt)
+{
+	Size		mem = MemoryContextMemAllocated(round_cxt, true);
+	Size		total = 0,
+				free = 0;
+
+	rs->round_mem_max = Max(rs->round_mem_max, mem);
+	rs->round_mem_sum += mem;
+	context_space(round_cxt, &total, &free);
+	rs->round_live_max = Max(rs->round_live_max, total - free);
+	rs->round_live_sum += total - free;
+	if (rs->held_cxt != NULL && rs->held_cxt != round_cxt)
+		mem += MemoryContextMemAllocated(rs->held_cxt, true);
+	rs->round_peak = Max(rs->round_peak, mem);
 	robust_cost_round_project(-1);
 	unview(rs);
 	robust_cost_search_restore(rs->cost_save);
 	rs->round = -1;
+}
+
+/*
+ * robust_search_record_begin
+ *		robust_round_order = replay: round 0 starts; record the join pairs
+ *		it builds (robust_search_note_join), in 'pairs_cxt', where
+ *		make_join_rel() builds the join relations and restrictlists of round
+ *		0 too (robust_search_pairs_cxt), kept for rounds 1 .. N-1 until
+ *		robust_search_replay_end.
+ */
+void
+robust_search_record_begin(RobustSearch *rs, int levels_needed,
+						   MemoryContext pairs_cxt)
+{
+	rs->joins = MemoryContextAllocZero(pairs_cxt,
+									   sizeof(List *) * (levels_needed + 1));
+	rs->nlevels = levels_needed;
+	rs->held_cxt = pairs_cxt;
+	rs->memo_state = NULL;
+	rs->recording = true;
+}
+
+/*
+ * robust_search_pairs_cxt
+ *		The memory context make_join_rel() builds a join relation and its
+ *		restrictlist in: round 0's pairs context while round 0 of a replay
+ *		runs, else NULL (the current one).
+ */
+MemoryContext
+robust_search_pairs_cxt(PlannerInfo *root)
+{
+	RobustSearch *rs = root->robust_search;
+
+	return rs != NULL && rs->recording ? rs->held_cxt : NULL;
+}
+
+/*
+ * robust_search_note_join
+ *		make_join_rel() built (or found) joinrel from rel1 and rel2, at the
+ *		level join_search_one_level() is building: in round 0 of a replay,
+ *		record the pair, with a copy of sjinfo if it is make_join_rel's own
+ *		('sjinfo_local', a plain inner join's, on its stack).
+ */
+void
+robust_search_note_join(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2,
+						RelOptInfo *joinrel, SpecialJoinInfo *sjinfo,
+						bool sjinfo_local, List *restrictlist, bool created)
+{
+	RobustSearch *rs = root->robust_search;
+	int			lev = root->join_cur_level;
+	RobustJoinEvent *ev;
+
+	if (!rs->recording)
+		return;
+	if (lev < 2 || lev > rs->nlevels)
+		elog(ERROR, "RobDP: a join at level %d of a search of %d levels",
+			 lev, rs->nlevels);
+	ev = MemoryContextAlloc(rs->held_cxt, sizeof(RobustJoinEvent));
+	ev->rel1 = rel1;
+	ev->rel2 = rel2;
+	ev->joinrel = joinrel;
+	if (sjinfo_local)
+	{
+		ev->sjinfo = MemoryContextAlloc(rs->held_cxt, sizeof(SpecialJoinInfo));
+		memcpy(ev->sjinfo, sjinfo, sizeof(SpecialJoinInfo));
+	}
+	else
+		ev->sjinfo = sjinfo;
+	ev->restrictlist = restrictlist;
+	ev->created = created;
+	ev->jcx_cache = NIL;
+	ev->enum_cache = NIL;
+	{
+		MemoryContext old = MemoryContextSwitchTo(rs->held_cxt);
+
+		rs->joins[lev] = lappend(rs->joins[lev], ev);
+		MemoryContextSwitchTo(old);
+	}
+	rs->cur_event = ev;
+}
+
+void
+robust_search_record_end(RobustSearch *rs)
+{
+	rs->recording = false;
+	rs->cur_event = NULL;
+}
+
+/* The pairs round 0 joined at a level, in order */
+List *
+robust_search_joins(RobustSearch *rs, int level)
+{
+	Assert(level >= 2 && level <= rs->nlevels);
+	return rs->joins[level];
+}
+
+/* A later round of a replay joins the pair of ev (replay_join_rel) */
+void
+robust_search_replay_join(PlannerInfo *root, RobustJoinEvent *ev)
+{
+	RobustSearch *rs = root->robust_search;
+
+	rs->cur_event = ev;
+	replay_join_rel(root, ev->rel1, ev->rel2, ev->joinrel, ev->sjinfo,
+					ev->restrictlist, ev->created);
+	rs->cur_event = NULL;
+}
+
+/*
+ * robust_search_join_cache
+ *		In a replay, the list robustcost.c keeps from round to round for the
+ *		pair being joined (RobustJoinEvent.jcx_cache), if joinrel and
+ *		restrictlist are that pair's; NULL otherwise.  Its memory context is
+ *		the one robust_cost_replay_begin was given.
+ */
+List **
+robust_search_join_cache(PlannerInfo *root, RelOptInfo *joinrel,
+						 List *restrictlist)
+{
+	RobustSearch *rs = root->robust_search;
+	RobustJoinEvent *ev;
+
+	if (rs == NULL || rs->joins == NULL || (ev = rs->cur_event) == NULL ||
+		ev->joinrel != joinrel || ev->restrictlist != restrictlist)
+		return NULL;
+	return &ev->jcx_cache;
+}
+
+/*
+ * robust_search_enum_cache
+ *		The same for joinpath.c's robust_replay_memo
+ *		(RobustJoinEvent.enum_cache), with the memory context it lives in:
+ *		the pairs' one.
+ */
+List **
+robust_search_enum_cache(PlannerInfo *root, RelOptInfo *joinrel,
+						 List *restrictlist, MemoryContext *cxt)
+{
+	RobustSearch *rs = root->robust_search;
+	RobustJoinEvent *ev;
+
+	if (rs == NULL || rs->joins == NULL || (ev = rs->cur_event) == NULL ||
+		ev->joinrel != joinrel || ev->restrictlist != restrictlist)
+		return NULL;
+	*cxt = rs->held_cxt;
+	return &ev->enum_cache;
+}
+
+/*
+ * robust_search_memo_state
+ *		A pointer joinpath.c's robust_replay_memo keeps for the whole replay,
+ *		to state in the pairs' memory; NULL outside a replay.
+ */
+void **
+robust_search_memo_state(PlannerInfo *root)
+{
+	RobustSearch *rs = root->robust_search;
+
+	if (rs == NULL || rs->joins == NULL)
+		return NULL;
+	return &rs->memo_state;
+}
+
+/*
+ * robust_search_replay_reset
+ *		A later round of a replay starts: round 0's join relations become
+ *		as build_join_rel() makes them, before their size estimate (the
+ *		pair that built them sets it again, replay_join_rel): no paths, no
+ *		ParamPathInfos, no rows.  The rest of a relation (its target list,
+ *		joininfo, consider_parallel ...) depends only on the pair that built
+ *		it, the same in every round.
+ */
+void
+robust_search_replay_reset(RobustSearch *rs)
+{
+	for (int lev = 2; lev <= rs->nlevels; lev++)
+	{
+		ListCell   *lc;
+
+		foreach(lc, rs->joins[lev])
+		{
+			RobustJoinEvent *ev = (RobustJoinEvent *) lfirst(lc);
+			RelOptInfo *rel = ev->joinrel;
+
+			if (!ev->created)
+				continue;
+			rel->rows = 0;
+			rel->robust_rows = NULL;
+			rel->robust_querylets = NIL;
+			rel->pathlist = NIL;
+			rel->ppilist = NIL;
+			rel->partial_pathlist = NIL;
+			rel->cheapest_startup_path = NULL;
+			rel->cheapest_total_path = NULL;
+			rel->cheapest_unique_path = NULL;
+			rel->cheapest_parameterized_paths = NIL;
+			Assert(rel->robust_precheck == NULL && rel->robust_twins == NULL);
+		}
+	}
+}
+
+/* The replay is done: the pairs' memory is about to be freed */
+void
+robust_search_replay_end(RobustSearch *rs)
+{
+	rs->joins = NULL;
+	rs->nlevels = 0;
+	rs->cur_event = NULL;
+	rs->held_cxt = NULL;
+	rs->memo_state = NULL;
+	rs->recording = false;
+}
+
+/*
+ * robust_search_report
+ *		The envelope pass of the search ran ('order', in 'ms'): a DEBUG1
+ *		line with its relations, time and memory, then start the counts
+ *		anew.  Memory: the most one round's context held (its blocks) and
+ *		the sum over the rounds; and the space still in use at the end of a
+ *		round (its relations and the paths they kept, without the paths
+ *		add_path freed), the most and the sum over the rounds, about what a
+ *		search that keeps every scenario's paths at once would hold.  And
+ *		the peak: the most the envelope pass held at the end of a round,
+ *		the round's context and, in a replay, round 0's relations and
+ *		restrictlists (held_cxt).
+ */
+void
+robust_search_report(RobustSearch *rs, const char *order, double ms)
+{
+	ereport(DEBUG1,
+			(errmsg_internal("RobDP envelope: order %s, %d rounds, %d rels, %.3f ms, round memory max %zu sum %zu bytes, live max %zu sum %zu bytes, peak %zu bytes",
+							 order, error_sample_count,
+							 list_length(rs->env_order), ms,
+							 rs->round_mem_max, rs->round_mem_sum,
+							 rs->round_live_max, rs->round_live_sum,
+							 rs->round_peak)));
+	rs->round_peak = 0;
+	rs->round_mem_max = 0;
+	rs->round_mem_sum = 0;
+	rs->round_live_max = 0;
+	rs->round_live_sum = 0;
+}
+
+/*
+ * robust_search_check_begin
+ *		robust_debug_check_rounds: set aside the envelope the round order
+ *		gave, and empty it (NaN) for the rounds to fill again; and put back
+ *		the state the envelope pass started from (the RestrictInfo caches,
+ *		robustcost.c's state), so that the rounds do not inherit what the
+ *		round order may have left behind.  (A check in a new session, as
+ *		case_job/env_ab.py does with the envelope files, is stronger still.)
+ */
+void *
+robust_search_check_begin(RobustSearch *rs)
+{
+	EnvCheck   *c = palloc(sizeof(EnvCheck));
+	int			N = error_sample_count;
+	int			i = 0;
+	ListCell   *lc;
+
+	c->n = list_length(rs->env_order);
+	c->cost = palloc(sizeof(double) * N * Max(c->n, 1));
+	c->partial = palloc(sizeof(double) * N * Max(c->n, 1));
+	foreach(lc, rs->env_order)
+	{
+		EnvEntry   *e = (EnvEntry *) lfirst(lc);
+
+		memcpy(c->cost + i * N, e->cost, sizeof(double) * N);
+		memcpy(c->partial + i * N, e->partial, sizeof(double) * N);
+		for (int s = 0; s < N; s++)
+		{
+			e->cost[s] = NAN;
+			e->partial[s] = NAN;
+		}
+		i++;
+	}
+	reset_rinfos(rs);
+	if (rs->cost_save != NULL)
+		robust_cost_search_restore(rs->cost_save);
+	return c;
+}
+
+/* The same double, bit for bit (any NaN is the same as any NaN) */
+static inline bool
+same_bits(double a, double b)
+{
+	if (isnan(a) || isnan(b))
+		return isnan(a) && isnan(b);
+	return memcmp(&a, &b, sizeof(double)) == 0;
+}
+
+static void
+check_rounds_value(RobustSearch *rs, EnvEntry *e, const char *what, int s,
+				   double order_value, double rounds_value)
+{
+	char	   *name;
+
+	if (same_bits(order_value, rounds_value))
+		return;
+	name = robust_relids_name(rs->root, e->relids);
+	elog(ERROR, "RobDP: C*%s(%s, %d) is %.17g with robust_round_order = %s but %.17g in the rounds",
+		 what, name ? name : "?", s, order_value,
+		 GetConfigOption("robust_round_order", false, false), rounds_value);
+}
+
+/*
+ * robust_search_check_end
+ *		The rounds ran again: every C*(U, s) and C*_p(U, s) they recorded
+ *		must be the one the round order gave, bit for bit (both missing
+ *		counts as the same), and they must have recorded no other relation.
+ *		An error if not.
+ */
+void
+robust_search_check_end(RobustSearch *rs, void *ref)
+{
+	EnvCheck   *c = (EnvCheck *) ref;
+	int			N = error_sample_count;
+	int			i = 0;
+	ListCell   *lc;
+
+	foreach(lc, rs->env_order)
+	{
+		EnvEntry   *e = (EnvEntry *) lfirst(lc);
+
+		if (i >= c->n)
+		{
+			char	   *name = robust_relids_name(rs->root, e->relids);
+
+			elog(ERROR, "RobDP: the rounds recorded C*(%s), which robust_round_order = %s did not",
+				 name ? name : "?",
+				 GetConfigOption("robust_round_order", false, false));
+		}
+		for (int s = 0; s < N; s++)
+		{
+			check_rounds_value(rs, e, "", s, c->cost[i * N + s], e->cost[s]);
+			check_rounds_value(rs, e, "_p", s, c->partial[i * N + s],
+							   e->partial[s]);
+		}
+		i++;
+	}
+	pfree(c->cost);
+	pfree(c->partial);
+	pfree(c);
 }
 
 /*

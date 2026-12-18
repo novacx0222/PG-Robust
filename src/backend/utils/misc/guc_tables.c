@@ -451,6 +451,13 @@ static const struct config_enum_entry robust_ppi_anchor_options[] = {
 	{NULL, 0, false}
 };
 
+static const struct config_enum_entry robust_round_order_options[] = {
+	{"rounds", ROBUST_ROUND_ORDER_ROUNDS, false},
+	{"reverse", ROBUST_ROUND_ORDER_REVERSE, false},
+	{"replay", ROBUST_ROUND_ORDER_REPLAY, false},
+	{NULL, 0, false}
+};
+
 static const struct config_enum_entry shared_memory_options[] = {
 #ifndef WIN32
 	{"sysv", SHMEM_TYPE_SYSV, false},
@@ -1141,6 +1148,32 @@ struct config_bool ConfigureNamesBool[] =
 		NULL, NULL, NULL
 	},
 	{
+		{"robust_debug_check_rounds", PGC_USERSET, DEVELOPER_OPTIONS,
+			gettext_noop("Checks the envelope of RobDP's robust_round_order against the plain rounds."),
+			gettext_noop("After the envelope pass, the rounds (one whole search per scenario) run again and "
+						 "every C*(U, s) must be the same bit for bit, or it is an error.  The envelope pass "
+						 "takes twice as long."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&robust_debug_check_rounds,
+		false,
+		NULL, NULL, NULL
+	},
+	{
+		{"robust_replay_memo", PGC_USERSET, DEVELOPER_OPTIONS,
+			gettext_noop("Keeps the scenario-free work of RobDP's join path enumeration from round to round of a replay."),
+			gettext_noop("With robust_round_order = replay, the merge join clauses and sort orders of a pair, "
+						 "the useful prefixes of the outer sort orders and the inner uniqueness are found once "
+						 "and kept, and each round finds a relation's cheapest path for a sort order once.  The "
+						 "envelope is the same bit for bit; robust_debug_check_rounds also checks every answer "
+						 "kept against a fresh one."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&robust_replay_memo,
+		true,
+		NULL, NULL, NULL
+	},
+	{
 		{"robust_gather_all", PGC_USERSET, DEVELOPER_OPTIONS,
 			gettext_noop("Offers a Gather on every partial path candidate of a join relation of RobDP's main pass."),
 			gettext_noop("When off, as in PostgreSQL, a plain Gather is built on the first kept partial path only. "
@@ -1182,7 +1215,7 @@ struct config_bool ConfigureNamesBool[] =
 			GUC_NOT_IN_SAMPLE | GUC_EXPLAIN
 		},
 		&robust_keep_features,
-		true,
+		false,
 		NULL, NULL, NULL
 	},
 	{
@@ -5291,6 +5324,21 @@ struct config_enum ConfigureNamesEnum[] =
 		},
 		&robust_ppi_anchor,
 		ROBUST_PPI_POINT, robust_ppi_anchor_options,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"robust_round_order", PGC_USERSET, DEVELOPER_OPTIONS,
+			gettext_noop("Selects how RobDP's envelope pass runs its plain searches, one per scenario."),
+			gettext_noop("rounds: a whole join search per scenario, one after the other; reverse: the same "
+						 "with the scenarios in reverse order (a test that no round depends on the rounds "
+						 "before it); replay: the first round records the join pairs it builds, and the "
+						 "others run those pairs on its join relations.  Every order gives the same "
+						 "envelope, bit for bit (robust_debug_check_rounds)."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&robust_round_order,
+		ROBUST_ROUND_ORDER_ROUNDS, robust_round_order_options,
 		NULL, NULL, NULL
 	},
 

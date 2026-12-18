@@ -16,9 +16,12 @@
 
 #include "miscadmin.h"
 #include "optimizer/appendinfo.h"
+#include "optimizer/cost.h"
 #include "optimizer/joininfo.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
+#include "optimizer/robust.h"
+#include "optimizer/robustsearch.h"
 #include "partitioning/partbounds.h"
 #include "utils/memutils.h"
 
@@ -695,6 +698,9 @@ make_join_rel(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2)
 	SpecialJoinInfo sjinfo_data;
 	RelOptInfo *joinrel;
 	List	   *restrictlist;
+	int			nrels;
+	MemoryContext pairs_cxt;
+	MemoryContext oldcxt = NULL;
 
 	/* We should never try to join two overlapping sets of rels. */
 	Assert(!bms_overlap(rel1->relids, rel2->relids));
@@ -758,9 +764,29 @@ make_join_rel(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2)
 	 * Find or build the join RelOptInfo, and compute the restrictlist that
 	 * goes with this particular joining.
 	 */
+	nrels = list_length(root->join_rel_list);
+	pairs_cxt = NULL;
+	if (root->robust_pass == ROBUST_PASS_ENVELOPE &&
+		root->robust_search != NULL)
+		pairs_cxt = robust_search_pairs_cxt(root);
+	if (pairs_cxt != NULL)
+		oldcxt = MemoryContextSwitchTo(pairs_cxt);
 	joinrel = build_join_rel(root, joinrelids, rel1, rel2,
 							 sjinfo, pushed_down_joins,
 							 &restrictlist);
+
+	/*
+	 * RobDP: the first round of the envelope pass records the pair for the
+	 * others to replay (robust_round_order = replay, replay_join_rel); the
+	 * relation and restrictlist are built in memory kept for them.
+	 */
+	if (pairs_cxt != NULL)
+	{
+		robust_search_note_join(root, rel1, rel2, joinrel, sjinfo,
+								sjinfo == &sjinfo_data, restrictlist,
+								list_length(root->join_rel_list) > nrels);
+		MemoryContextSwitchTo(oldcxt);
+	}
 
 	/*
 	 * If we've already proven this join is empty, we needn't consider any
@@ -881,6 +907,32 @@ add_outer_joins_to_relids(PlannerInfo *root, Relids input_relids,
 	}
 
 	return input_relids;
+}
+
+/*
+ * replay_join_rel
+ *	  RobDP, robust_round_order = replay: what make_join_rel() did for a
+ *	  pair of relations in the first round of the envelope pass, done again
+ *	  in a later round on the first round's join relation, SpecialJoinInfo
+ *	  and restrictlist (robustsearch.h, robust_search_note_join).  'created':
+ *	  the pair built the relation there, so it is given its size estimate
+ *	  first, as build_join_rel() does; the estimate is the round's, from the
+ *	  input relations' rows in its scenario.
+ */
+void
+replay_join_rel(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2,
+				RelOptInfo *joinrel, SpecialJoinInfo *sjinfo,
+				List *restrictlist, bool created)
+{
+	if (created)
+		set_joinrel_size_estimates(root, joinrel, rel1, rel2, sjinfo,
+								   restrictlist);
+
+	/* As make_join_rel() */
+	if (is_dummy_rel(joinrel))
+		return;
+	populate_joinrel_with_paths(root, rel1, rel2, joinrel, sjinfo,
+								restrictlist);
 }
 
 /*

@@ -3244,6 +3244,8 @@ typedef struct JoinPathExtraData
 	SpecialJoinInfo *sjinfo;
 	SemiAntiJoinFactors semifactors;
 	Relids		param_source_rels;
+	/* RobDP (joinpath.c): the call's robust_replay_memo entry, or NULL */
+	struct RobustJoinMemo *robust_memo;
 } JoinPathExtraData;
 
 /*
