@@ -6,7 +6,7 @@ that never ran before get executed.
 
 ## What m7 is
 
-m7 is tag `robdp-m7` on robdp/m2. It adds the GUC `robust_tie_break` (enum) and `robust_tie_seed` (int, default 0).
+m7 is tag `robdp-m7` on branch robdp (was robdp/m2). It adds the GUC `robust_tie_break` (enum) and `robust_tie_seed` (int, default 0).
 
 - **cost** (the default): ties go by E[Cost], then the point cost. This is m6 bit for bit.
 - **random**: every tie goes by a random key. The key is a hash of robust_tie_seed, the relation and the
@@ -71,7 +71,7 @@ COMMON=(--conf /home/ubuntu/experiments/plans-1128/conf/postgresql.paper.conf --
    envelope check compares its md5.
 
    ```bash
-   (cd /home/ubuntu/robdp/PG-Robust-v2 && git fetch --tags && git checkout robdp/m2 && git pull --ff-only && git describe --tags)
+   (cd /home/ubuntu/robdp/PG-Robust-v2 && git fetch --tags && git checkout robdp && git pull --ff-only && git describe --tags)
    bash ../server/build_m1_m4.sh /home/ubuntu/robdp 4 m7
    strings /home/ubuntu/robdp/install/m7/bin/postgres | grep -cx original     # 1
    python3 -c "import json,hashlib; m=json.load(open('$OLD/envelopes/m5/meta.json'))['fingerprint']['postgres_md5']; print('install/m5 unchanged:', m == hashlib.md5(open('/home/ubuntu/robdp/install/m5/bin/postgres','rb').read()).hexdigest())"

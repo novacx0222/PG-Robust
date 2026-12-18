@@ -233,7 +233,7 @@ def describe(plan):
                 workers=ph.workers, cost=plan['Plan']['Total Cost'], warnings=ph.warnings)
 
 
-DESC = {'m0': 'stock PostgreSQL 16.2', 'm1': 'v20, the robust planner of the paper (PG-Robust robdp/m1)',
+DESC = {'m0': 'stock PostgreSQL 16.2', 'm1': 'v20, the robust planner of the paper (PG-Robust, branch old)',
         'm3': 'the m2 rewrite at tag robdp-m3', 'm4': 'the m2 rewrite at tag robdp-m4: m3 with robust_ppi_anchor = point',
         'm5': 'the m2 rewrite at tag robdp-m5: m4 with the top-join scores, C* for a missing C*_p, envelope files',
         'm6': 'm5 with robust_keep_features (on: m5; off: exactly add_path_limit + retain_path_limit paths, as v20)',

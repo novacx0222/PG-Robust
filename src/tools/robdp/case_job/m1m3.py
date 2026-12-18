@@ -1,8 +1,8 @@
 """m1 vs m3 (vs stock) on JOB test queries with the regenerated PAR2QO
 error profiles (train-50 profiles, test queries only).
 
-Per mode (m0 = stock PostgreSQL 16.2, m1 = PG-Robust robdp/m1, m3 =
-robdp/m2) the script (re)starts the server on --pgdata with that mode's
+Per mode (m0 = stock PostgreSQL 16.2, m1 = PG-Robust, branch old, m3 =
+branch robdp) the script (re)starts the server on --pgdata with that mode's
 binaries (one data directory serves all three: same catalog version), then
 for every selected query:
   1. one stock EXPLAIN ANALYZE to warm the cache (not recorded),
