@@ -3,7 +3,7 @@
 
     python3 gen_plans.py --pg m0|m1|m4|m5 --conf PAPER.conf --out DIR
         [--profiles DIR] [--workload cardinality] [--templates 1,2,...] [--skip 29]
-        [--per 200] [--leak_filter] [--configs cost0,pen8] [--parallel 4]
+        [--per 100] [--leak_filter] [--configs cost0,pen8] [--parallel 4]
         [--set shared_buffers=2GB,...] [--analyze] [--bin DIR] [--dry_run]
         [--no_scores | --scores_only]
 
@@ -24,7 +24,7 @@ the server log, which v20's ProbNoPenalty writes by the gigabyte).
 The settings in effect (pg_settings) go to notes.md.
 
 Queries: per template the first --per test queries of <template>_testing.json
-(--leak_filter: after dropping those whose SQL occurs in the training data), the
+(testing_0..per-1; --leak_filter: without those whose SQL occurs in training_50 or repeats), the
 templates of --templates without --skip.  m0 plans tag pg (stock), m1 / m4 the
 robust configurations --configs on the error profiles --profiles/<workload>/<t>/
 (the same profiles for m1 and m4).
@@ -101,7 +101,7 @@ def add_args(ap, out=True):
                     'max_parallel_maintenance_workers')
     ap.add_argument('--set', default='shared_buffers=2GB', help='more overrides of the conf, k=v,...')
     ap.add_argument('--bin', help='binaries of --pg (default <ROBDP_HOME>/install/<pg>/bin)')
-    ap.add_argument('--leak_filter', action='store_true', help='drop test queries whose SQL occurs in training')
+    ap.add_argument('--leak_filter', action='store_true', help='drop test queries whose SQL occurs in training_50 or repeats')
     # --configs (bench.add_common_args) also takes 'grid': ec,ep,wc,wp,rc and 4*/8* (m1m3.GRID)
     # log_min_messages = fatal for the planning sessions: v20's ProbNoPenalty (robust_cover) logs every greedy
     # step at LOG, with the statement, gigabytes on the JOB; plans do not depend on it

@@ -317,8 +317,8 @@ def write_notes(d, mode, args, work):
                     f"\n## Queries\n\n- templates {','.join(t.split('-')[0] for t, _ in work)} "
                     f"(skipped: {args.skip or 'none'})\n"
                     f"- per template the first {args.per} test queries of `<template>_testing.json`"
-                    + ('' if args.keep_leaked else ', after dropping test queries whose SQL also occurs in the '
-                       'training data (training_50/400 and the released training_400)')
+                    + ('' if args.keep_leaked else ', after dropping test queries whose SQL also occurs in '
+                       'training_50 or repeats an earlier one')
                     + f"\n- {sum(len(qs) for _, qs in work)} queries; per template: {counts}\n"
                     "\n## Files\n\n"
                     "- `hints.jsonl`: one line per query: mode, query, template and, per tag, hint (pg_hint_plan "

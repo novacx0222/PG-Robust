@@ -142,4 +142,6 @@ python3 plan_collect.py --exp $NEW --pg m7 "${COMMON[@]}" --configs paper_all --
 python3 plan_run.py --exp $NEW --per 100
 ```
 
-csv has fewer test queries per template: the test queries whose SQL is also a training query are left out.
+Queries are testing_0..99 (`--per 100`), all of them by default. With `--leak_filter` the ones whose SQL also
+occurs in training_50 (or repeats an earlier one) are left out and not replaced, so a template has fewer
+(csv: 2248 of 3200 left, T32 none, T16 5, T2 6; CARVER: 3142 of 3300, T32 14, T2 54). No other training file is read.

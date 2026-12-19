@@ -26,10 +26,10 @@ Every executed EXPLAIN ANALYZE plan is kept, complete, in
 DIR/plans/<mode>/<q>-0.jsonl.gz (one JSON object per line: mode, query, tag,
 run, plan; gzip members are appended, read with gzip.open).
 
-Queries: <q>-0_testing.json (testing_0..199) in id order, leaving out the
-queries whose SQL occurs in the training data (training_50, which the
-profiles come from, and training_400) and repeated SQL (--keep_leaked keeps
-them), the first --per.  Profiles: --profiles/<workload>/<q>-0/ (the m3
+Queries: the first --per of <q>-0_testing.json (testing_0..per-1) in id
+order, leaving out the queries whose SQL occurs in training_50 (which the
+profiles come from; no other training file is read) and repeated SQL
+(--keep_leaked keeps them); nothing past testing_<per-1> replaces them.  Profiles: --profiles/<workload>/<q>-0/ (the m3
 layout, which m1 reads too).
 
 DIR/results.jsonl gets one line per (mode, query) as it finishes, so an
@@ -57,7 +57,7 @@ ALL_TEMPLATES = ','.join(str(t) for t in range(1, 34) if t != 29)
 
 def queries_for(args, t):
     if not args.keep_leaked:
-        return select_queries(args.queries, args.workload, t, args.per, args.released)
+        return select_queries(args.queries, args.workload, t, args.per)
     test = json.load(open(f'{args.queries}/{t}_{args.workload}/raw_data/{t}_testing.json'))
     return list(test.items())[:args.per]
 
@@ -258,8 +258,8 @@ def add_common_args(ap, out=True):
         ap.add_argument('--out', required=True, help='results directory')
     ap.add_argument('--templates', default=ALL_TEMPLATES)
     ap.add_argument('--skip', default='', help='templates to leave out, e.g. 7,19,24,29')
-    ap.add_argument('--per', type=int, default=200, help='test queries per template (after the leakage filter)')
-    ap.add_argument('--keep_leaked', action='store_true', help='do not drop test queries that occur in the training data')
+    ap.add_argument('--per', type=int, default=100, help='test queries per template: testing_0..per-1 (fewer after the leakage filter)')
+    ap.add_argument('--keep_leaked', action='store_true', help='do not drop test queries that occur in training_50 or repeat')
     ap.add_argument('--repeat', type=int, default=3)
     ap.add_argument('--warmup', type=int, default=1)
     ap.add_argument('--modes', default='m0,m1,m3')
@@ -268,7 +268,6 @@ def add_common_args(ap, out=True):
     ap.add_argument('--workload', default='cardinality')
     ap.add_argument('--profiles', default=f'{ROOT}/data/par2qo-ep/m3', help='<dir>/<workload>/<q>-0/')
     ap.add_argument('--queries', default=f'{ROOT}/data/par2qo-ep/imdb', help='<dir>/<q>-0_<workload>/raw_data/')
-    ap.add_argument('--released', default=f'{ROOT}/PG-PAR2QO/code/data/imdb-new')
     ap.add_argument('--pgdata', default=f'{ROOT}/data/par2qo-ep/pgdata')
     ap.add_argument('--pglog', default=f'{ROOT}/data/par2qo-ep/pgdata.log')
     for m in MODES:

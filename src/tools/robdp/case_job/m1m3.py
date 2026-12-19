@@ -18,10 +18,11 @@ Paths default to the layout under $ROBDP_HOME (default ~/RobDP):
 install/<m0|m1|m3>/bin (locally install/p0-release and v2-release for m1 and
 m3), data/par2qo-ep/{m3,imdb,pgdata} and PG-PAR2QO/code/data/imdb-new.
 
-Queries: the test set (<q>-0_testing.json, testing_0..199) in id order,
-leaving out every query whose SQL (whitespace-normalized) occurs in the
-training data (training_50, which the profiles come from, and training_400)
-and repeats of an earlier test query; the first --per that remain.
+Queries: the first --per test queries (<q>-0_testing.json, testing_0..per-1)
+in id order, leaving out every query whose SQL (whitespace-normalized) occurs
+in training_50 (the training queries the profiles come from; no other
+training file is read) and repeats of an earlier test query.  Nothing past
+testing_<per-1> is taken in their place, so a template can have fewer.
 
 Results go to --out (JSON) after every query; a rerun with the same --out
 skips the (mode, query) pairs already there, so an interrupted run resumes.
@@ -167,22 +168,20 @@ def exp_workload(exp, workload=None, write=True):
     return have
 
 
-def select_queries(qdir, w, t, per, released=None):
+def select_queries(qdir, w, t, per):
+    """testing_0..per-1 without the queries whose SQL occurs in training_50 or repeats an earlier one (no
+    replacement from testing_per.. on)"""
     d = f'{qdir}/{t}_{w}/raw_data'
     test = json.load(open(f'{d}/{t}_testing.json'))
-    train = set()
-    for f in (f'{d}/{t}_training_50.json', f'{d}/{t}_training_400.json',
-              f'{released or ROOT + "/PG-PAR2QO/code/data/imdb-new"}/{t}_{w}/raw_data/{t}_training_400.json'):
-        if os.path.exists(f):
-            train |= set(map(norm, json.load(open(f)).values()))
+    train = set(map(norm, json.load(open(f'{d}/{t}_training_50.json')).values()))
     out, seen = [], set()
-    for name, sql in test.items():
-        s = norm(sql)
+    for name in sorted(test, key=lambda k: int(k.rsplit('_', 1)[1]))[:per]:
+        s = norm(test[name])
         if s in train or s in seen:
             continue
         seen.add(s)
-        out.append((name, sql))
-    return out[:per]
+        out.append((name, test[name]))
+    return out
 
 
 def robust_sets(mode, prof, cfg, args):
@@ -365,8 +364,6 @@ def main():
     ap.add_argument('--workload', default='cardinality')
     ap.add_argument('--profiles', default=f'{ROOT}/data/par2qo-ep/m3', help='<dir>/<workload>/<q>-0/')
     ap.add_argument('--queries', default=f'{ROOT}/data/par2qo-ep/imdb', help='<dir>/<q>-0_<workload>/raw_data/')
-    ap.add_argument('--released', default=f'{ROOT}/PG-PAR2QO/code/data/imdb-new',
-                    help='the released PAR2QO data (its training_400 queries are left out too)')
     ap.add_argument('--pgdata', default=f'{ROOT}/data/par2qo-ep/pgdata')
     ap.add_argument('--pglog', default=f'{ROOT}/data/par2qo-ep/pgdata.log')
     for m in MODES:
@@ -405,7 +402,7 @@ def main():
     work = []
     for q in args.templates.split(','):
         t = f'{q}-0'
-        for name, sql in select_queries(args.queries, args.workload, t, args.per, args.released):
+        for name, sql in select_queries(args.queries, args.workload, t, args.per):
             work.append((t, name, sql))
     if args.dry_run:
         for t in args.templates.split(','):
